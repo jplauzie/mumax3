@@ -5,10 +5,10 @@ import (
 )
 
 func init() {
-	DeclFunc("AllRegionShapes", AllRegionShapes, "Returns a function that gives the shape of each region.")
+	DeclFunc("ext_AllRegionShapes", ext_AllRegionShapes, "Returns a function that gives the shape of each region. Does not automatically update if the region is redefined or moved with Shift. Call as: allregions := ext_AllRegionShapes(); shape := allregions(i); on seperate lines. Note: double parentheses as ext_AllRegionShapes()(i) are not supported in mx3 scripts and must be split across two lines.")
 }
 
-func AllRegionShapes() func(int) Shape {
+func ext_AllRegionShapes() func(int) Shape {
 	mesh := Mesh()
 	arr := regions.HostList()
 	n := mesh.Size()
