@@ -1,19 +1,31 @@
 package engine
 
 // Minimize follows the steepest descent method as per Exl et al., JAP 115, 17D118 (2014).
+// Optionally uses a per-cell scalar (Jacobi/diagonal) preconditioner P:
+//   search direction  t~ = P t           (t = torque, tangent to m, so t~ stays tangent)
+//   BB1 step:         h = (s . P^-1 s) / (s . y)
+//   BB2 step:         h = (s . y) / (y . P y)
+// where s = m_new - m_old and y = (grad_new - grad_old) = k_old - k_new  (raw, unpreconditioned torques).
+// With MinimizerWeightedBB every dot product a.b is replaced by sum_i Ms_i a_i.b_i, which is the
+// energy-metric version of the same formulas (identical if Ms is uniform; also applies with P = 1).
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/mumax/3/cuda"
 	"github.com/mumax/3/data"
+	"github.com/mumax/3/util"
 )
 
 var (
-	DmSamples             int     = 10   // number of dm to keep for convergence check
-	StopMaxDm             float64 = 1e-6 // stop minimizer if sampled dm is smaller than this
-	MinimizeWallClockTime float64 = -1.0 // wall-clock time limit for minimization
-	MinimizeConverged     bool           // true if minimize converged, and false if the maximum wall-clock time is reached
+	DmSamples             int     = 10    // number of dm to keep for convergence check
+	StopMaxDm             float64 = 1e-6  // stop minimizer if sampled dm is smaller than this
+	MinimizeWallClockTime float64 = -1.0  // wall-clock time limit for minimization
+	MinimizeConverged     bool            // true if minimize converged, and false if the maximum wall-clock time is reached
+	MinimizePrecond       bool    = false // use diagonal preconditioner in Minimize
+	MinimizeVerbose       bool    = false // log a summary line per Minimize() call (and preconditioner stats)
+	MinimizeWeightedBB    bool    = false // weight the Barzilai-Borwein dot products by Ms (only matters if Ms varies)
 )
 
 func init() {
@@ -21,6 +33,9 @@ func init() {
 	DeclVar("MinimizerStop", &StopMaxDm, "Stopping max dM for Minimize")
 	DeclVar("MinimizerSamples", &DmSamples, "Number of max dM to collect for Minimize convergence check.")
 	DeclVar("MinimizeWallClockTime", &MinimizeWallClockTime, "Wall-clock time limit (seconds) for Minimize that will interrupt the minimization if exceeded. Set to -1 (default) to disable. An interrupted minimization does not guarantee a correct solution.")
+	DeclVar("MinimizerVerbose", &MinimizeVerbose, "Log a summary per Minimize() call (default false)")
+	DeclVar("MinimizerWeightedBB", &MinimizeWeightedBB, "Weight the Barzilai-Borwein dot products by Ms, i.e. use the energy metric (default false). No effect if Ms is uniform.")
+	DeclVar("MinimizerPrecond", &MinimizePrecond, "Use a diagonal (Jacobi) preconditioner in Minimize (default false)")
 }
 
 // fixed length FIFO. Items can be added but not removed
@@ -54,9 +69,12 @@ func (r *fifoRing) Max() float64 {
 }
 
 type Minimizer struct {
-	k      *data.Slice // torque saved to calculate time step
-	lastDm fifoRing
-	h      float32
+	k        *data.Slice // raw (unpreconditioned) torque saved to calculate time step
+	lastDm   fifoRing
+	h        float32
+	pc       *precond    // preconditioner (point or block Jacobi). nil = disabled
+	ms       cuda.MSlice // Ms, for the weighted BB dot products
+	weighted bool        // use Ms-weighted dot products in the BB step size
 }
 
 func (mini *Minimizer) Step() {
@@ -76,8 +94,16 @@ func (mini *Minimizer) Step() {
 	defer cuda.Recycle(m0)
 	data.Copy(m0, m)
 
+	// search direction: raw torque, or preconditioned torque
+	dir := k
+	if mini.pc != nil {
+		dir = cuda.Buffer(3, size)
+		defer cuda.Recycle(dir)
+		mini.pc.apply(dir, k, m, true)
+	}
+
 	// make descent
-	cuda.Minimize(m, m0, k, h)
+	cuda.Minimize(m, m0, dir, h)
 
 	// calculate new torque for next step
 	k0 := cuda.Buffer(3, size)
@@ -100,13 +126,41 @@ func (mini *Minimizer) Step() {
 	setLastErr(mini.lastDm.Max()) // report maxDm to user as LastErr
 
 	// adjust next time step
+	// dot(a, b) = sum_i a_i.b_i, or sum_i Ms_i a_i.b_i with MinimizerWeightedBB (energy metric)
+	var wbuf *data.Slice
+	if mini.weighted {
+		wbuf = cuda.Buffer(3, size)
+		defer cuda.Recycle(wbuf)
+	}
+	dot := func(a, b *data.Slice) float32 {
+		if wbuf == nil {
+			return cuda.Dot(a, b)
+		}
+		cuda.PrecondMsMul(wbuf, a, mini.ms)
+		return cuda.Dot(wbuf, b)
+	}
+
 	var nom, div float32
-	if NSteps%2 == 0 {
-		nom = cuda.Dot(dm, dm)
-		div = cuda.Dot(dm, dk)
+	if mini.pc == nil {
+		if NSteps%2 == 0 {
+			nom = dot(dm, dm)
+			div = dot(dm, dk)
+		} else {
+			nom = dot(dm, dk)
+			div = dot(dk, dk)
+		}
 	} else {
-		nom = cuda.Dot(dm, dk)
-		div = cuda.Dot(dk, dk)
+		tmp := cuda.Buffer(3, size)
+		defer cuda.Recycle(tmp)
+		if NSteps%2 == 0 {
+			mini.pc.applyInv(tmp, dm, m) // P^-1 s
+			nom = dot(dm, tmp)
+			div = dot(dm, dk)
+		} else {
+			mini.pc.apply(tmp, dk, m, false) // P y
+			nom = dot(dm, dk)
+			div = dot(dk, tmp)
+		}
 	}
 	if div != 0. {
 		mini.h = nom / div
@@ -121,7 +175,13 @@ func (mini *Minimizer) Step() {
 }
 
 func (mini *Minimizer) Free() {
-	mini.k.Free()
+	if mini.k != nil {
+		mini.k.Free()
+		mini.k = nil
+	}
+	// NOTE: the preconditioner (mini.pc) is deliberately NOT freed here. RunWhile() calls stepper.Free()
+	// before the first step ("start from a clean state"), which would discard the
+	// preconditioner. They are freed by Minimize() after the run instead.
 }
 
 // helper function that returns false if the wall clock time limit is exceeded. If the wall-clock time is negative, this function always returns true.
@@ -176,16 +236,39 @@ func Minimize() bool {
 		h:      1e-4,
 		k:      nil,
 		lastDm: FifoRing(DmSamples)}
+	if MinimizePrecond {
+		// built once per Minimize() call: parameters/geometry may have changed since the last call
+		mini.pc = buildPrecond(M.Buffer().Size())
+		defer releasePrecond(mini.pc)
+	}
+	if MinimizeWeightedBB {
+		ms := Msat.MSlice()
+		if ms.DevPtr(0) == nil {
+			ms.Recycle() // uniform Ms: the weights cancel in every BB formula
+		} else {
+			mini.ms, mini.weighted = ms, true
+			defer ms.Recycle()
+		}
+	}
 	stepper = &mini
 
 	cond := func() bool {
 		return (mini.lastDm.count < DmSamples || mini.lastDm.Max() > StopMaxDm) && WallclockTimer(TimerStart, MinimizeWallClockTime)
 	}
 
+	n0 := NSteps
 	RunWhile(cond)
 	pause = true
 	// if the loop ended because of convergence, then MinimizeConverged is true. If the loop ended because of wall-clock time, then MinimizeConverged is false.
 	MinimizeConverged = !(mini.lastDm.count < DmSamples || mini.lastDm.Max() > StopMaxDm)
+	if MinimizeVerbose {
+		blk := -1
+		if mini.pc != nil {
+			blk = mini.pc.block
+		}
+		util.Log(fmt.Sprintf("minimize[v7]: precond=%v block=%d weightedBB=%v steps=%d converged=%v final h=%g lastDm=%g",
+			mini.pc != nil, blk, mini.weighted, NSteps-n0, MinimizeConverged, mini.h, mini.lastDm.Max()))
+	}
 	stepper.Free()
 	return MinimizeConverged
 }

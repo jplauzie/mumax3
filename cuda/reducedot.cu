@@ -8,4 +8,3 @@ reducedot(float* __restrict__ x1, float* __restrict__ x2,
           float*__restrict__  dst, float initVal, int n) {
     reduceDeterministic(load_prod, sum)
 }
-
