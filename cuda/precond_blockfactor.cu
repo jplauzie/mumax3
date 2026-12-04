@@ -47,7 +47,10 @@ static __device__ inline int pc_stride(int axis, int tx, int ty, int tz, int per
     return e0 * pc_ext(p1, tx, ty, tz);
 }
 
-// Block-Jacobi preconditioner, setup. ONE WARP PER TILE (launch with 32*T threads).
+// Block-Jacobi preconditioner, setup. ONE WARP PER (TILE, SYSTEM) (launch with 32*T*ncf threads).
+// ncf = 1: one system per tile, solving all 3 components (isotropic stiffness, kx=ky=kz=0).
+// ncf = 3: one system per tile and component c, with the diagonal d_i + k_c*Ms_i (axis-aligned
+//          tensor, e.g. the demag self-term mu0*Ms*(N_cc - 1/3)); factor index = 3*tile + c.
 //
 // The grid is cut into tiles of tx*ty*tz cells (smaller at the grid edge; padded cells and
 // empty/Ms=0 cells are decoupled identity rows). For each tile we assemble the symmetric
@@ -69,13 +72,18 @@ precondblockfactor(float* __restrict__ L,
                    int Nx, int Ny, int Nz,
                    int tx, int ty, int tz, int perm, int bw,
                    int nTx, int nTy, int nTz,
+                   int ox, int oy, int oz,
                    float shift,
+                   float kx, float ky, float kz, int ncf,
                    float* stats) {
 
     int gtid = ( blockIdx.y*gridDim.x + blockIdx.x ) * blockDim.x + threadIdx.x;
-    int tile = gtid >> 5;
+    int gwarp = gtid >> 5;          // one warp per (tile, system); ncf systems per tile
     int lane = gtid & 31;
     int T = nTx * nTy * nTz;
+    int tile = gwarp / ncf;
+    int comp = (ncf == 3) ? (gwarp % 3) : 0;
+    float kc = (comp == 0) ? kx : ((comp == 1) ? ky : kz);   // extra diagonal per unit Ms for this component
     if (tile >= T) {
         return; // whole warp
     }
@@ -83,13 +91,13 @@ precondblockfactor(float* __restrict__ L,
     int tix = tile % nTx;
     int tiy = (tile / nTx) % nTy;
     int tiz = tile / (nTx * nTy);
-    int x0 = tix * tx;
-    int y0 = tiy * ty;
-    int z0 = tiz * tz;
+    int x0 = tix * tx - ox;   // tile origin, shifted by (ox,oy,oz): cells outside the grid are padding
+    int y0 = tiy * ty - oy;
+    int z0 = tiz * tz - oz;
     int n = tx * ty * tz;
     int W = bw + 1;
 
-    float* A = L + (size_t)tile * (size_t)n * (size_t)W;
+    float* A = L + (size_t)gwarp * (size_t)n * (size_t)W;
 
     for (int e = lane; e < n * W; e += 32) {
         A[e] = 0.0f;
@@ -105,20 +113,20 @@ precondblockfactor(float* __restrict__ L,
         int gz = z0 + lz;
 
         float diag = 1.0f;
-        if (gx < Nx && gy < Ny && gz < Nz) {
+        if (gx >= 0 && gy >= 0 && gz >= 0 && gx < Nx && gy < Ny && gz < Nz) {
             int I = (gz * Ny + gy) * Nx + gx;
             if (pc_active(mx, my, mz, Ms_, Ms_mul, I)) {
-                diag = d[I] * (1.0f + shift);
                 float ms_i = pc_par(Ms_, Ms_mul, I);
+                diag = (d[I] + kc * ms_i) * (1.0f + shift);
                 uint8_t r0 = regions[I];
 
                 for (int dir = 0; dir < 3; dir++) {
                     bool has;
                     int J;
                     float w;
-                    if (dir == 0)      { has = (lx > 0); J = I - 1;       w = wx; }
-                    else if (dir == 1) { has = (ly > 0); J = I - Nx;      w = wy; }
-                    else               { has = (lz > 0); J = I - Nx * Ny; w = wz; }
+                    if (dir == 0)      { has = (lx > 0 && gx > 0); J = I - 1;       w = wx; }
+                    else if (dir == 1) { has = (ly > 0 && gy > 0); J = I - Nx;      w = wy; }
+                    else               { has = (lz > 0 && gz > 0); J = I - Nx * Ny; w = wz; }
 
                     if (has && pc_active(mx, my, mz, Ms_, Ms_mul, J)) {
                         int delta = pc_stride(dir, tx, ty, tz, perm);
@@ -148,10 +156,10 @@ precondblockfactor(float* __restrict__ L,
             int gx = x0 + lx;
             int gy = y0 + ly;
             int gz = z0 + lz;
-            if (gx < Nx && gy < Ny && gz < Nz) {
+            if (gx >= 0 && gy >= 0 && gz >= 0 && gx < Nx && gy < Ny && gz < Nz) {
                 int I = (gz * Ny + gy) * Nx + gx;
                 if (pc_active(mx, my, mz, Ms_, Ms_mul, I)) {
-                    pmin = fminf(pmin, akk / (d[I] * (1.0f + shift)));
+                    pmin = fminf(pmin, akk / ((d[I] + kc * pc_par(Ms_, Ms_mul, I)) * (1.0f + shift)));
                 }
             }
         }
