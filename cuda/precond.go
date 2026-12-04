@@ -72,16 +72,17 @@ func AddPrecondAnisotropy(d, m *data.Slice, Msat, Ku1, Ku2, Kc1, Kc2, Kc3 MSlice
 
 // Factorizes the tile-restricted exchange(+self terms) matrices into L (banded Cholesky, tile-major).
 // perm encodes the axis order inside a tile (fastest first, 2 bits per axis, 0=x 1=y 2=z).
-// One warp per tile. stats (3 floats, initialised to {0, 0, 3e38}) receives the pivot statistics.
+// One warp per (tile, system): ncf=1 (isotropic) or ncf=3 (per-component diagonal d+kd[c]*Ms).
+// stats (3 floats, initialised to {0, 0, 3e38}) receives the pivot statistics.
 func PrecondBlockFactor(L, d, m *data.Slice, Msat MSlice, Aex SymmLUT, regions *Bytes, mesh *data.Mesh,
-	tile [3]int, perm, bw int, nTiles [3]int, shift float32, stats *data.Slice) {
+	tile [3]int, perm, bw int, nTiles, off [3]int, shift float32, kd [3]float32, ncf int, stats *data.Slice) {
 	c := mesh.CellSize()
 	wx := float32(2 / (c[X] * c[X]))
 	wy := float32(2 / (c[Y] * c[Y]))
 	wz := float32(2 / (c[Z] * c[Z]))
 	N := mesh.Size()
 	T := nTiles[X] * nTiles[Y] * nTiles[Z]
-	cfg := make1DConf(32 * T)
+	cfg := make1DConf(32 * T * ncf)
 	k_precondblockfactor_async(L.DevPtr(0), d.DevPtr(0),
 		m.DevPtr(X), m.DevPtr(Y), m.DevPtr(Z),
 		Msat.DevPtr(0), Msat.Mul(0),
@@ -90,13 +91,14 @@ func PrecondBlockFactor(L, d, m *data.Slice, Msat MSlice, Aex SymmLUT, regions *
 		N[X], N[Y], N[Z],
 		tile[X], tile[Y], tile[Z], perm, bw,
 		nTiles[X], nTiles[Y], nTiles[Z],
-		shift, stats.DevPtr(0), cfg)
+		off[X], off[Y], off[Z],
+		shift, kd[X], kd[Y], kd[Z], ncf, stats.DevPtr(0), cfg)
 }
 
 // dst = pscale * K_b^-1 src. If project, dst is made perpendicular to m. dst and src must differ.
 // scratch must hold 3 floats per cell of every tile. One warp per tile.
 func PrecondBlockSolve(dst, src, L, scratch, m *data.Slice, Msat MSlice, mesh *data.Mesh,
-	tile [3]int, perm, bw int, nTiles [3]int, pscale float32, project bool) {
+	tile [3]int, perm, bw int, nTiles, off [3]int, pscale float32, project bool) {
 	util.Argument(dst.NComp() == 3 && src.NComp() == 3)
 	N := mesh.Size()
 	T := nTiles[X] * nTiles[Y] * nTiles[Z]
@@ -113,12 +115,13 @@ func PrecondBlockSolve(dst, src, L, scratch, m *data.Slice, Msat MSlice, mesh *d
 		pscale, proj,
 		N[X], N[Y], N[Z],
 		tile[X], tile[Y], tile[Z], perm, bw,
-		nTiles[X], nTiles[Y], nTiles[Z], cfg)
+		nTiles[X], nTiles[Y], nTiles[Z],
+		off[X], off[Y], off[Z], cfg)
 }
 
 // dst = (1/pscale) * K_b src (inverse of PrecondBlockSolve). dst and src must differ.
 func PrecondBlockMatVec(dst, src, d, m *data.Slice, Msat MSlice, Aex SymmLUT, regions *Bytes, mesh *data.Mesh,
-	tile [3]int, invscale, shift float32) {
+	tile, off [3]int, invscale, shift float32, kd [3]float32) {
 	util.Argument(dst.NComp() == 3 && src.NComp() == 3)
 	c := mesh.CellSize()
 	wx := float32(2 / (c[X] * c[X]))
@@ -132,9 +135,10 @@ func PrecondBlockMatVec(dst, src, d, m *data.Slice, Msat MSlice, Aex SymmLUT, re
 		m.DevPtr(X), m.DevPtr(Y), m.DevPtr(Z),
 		Msat.DevPtr(0), Msat.Mul(0),
 		unsafe.Pointer(Aex), regions.Ptr,
-		wx, wy, wz, invscale, shift,
+		wx, wy, wz, invscale, shift, kd[X], kd[Y], kd[Z],
 		N[X], N[Y], N[Z],
-		tile[X], tile[Y], tile[Z], cfg)
+		tile[X], tile[Y], tile[Z],
+		off[X], off[Y], off[Z], cfg)
 }
 
 // dst = |Ms| * src for a 3-vector field (Ms may be uniform or per cell). see precond_msmul.cu
@@ -145,4 +149,34 @@ func PrecondMsMul(dst, src *data.Slice, Msat MSlice) {
 	k_precondmsmul_async(dst.DevPtr(X), dst.DevPtr(Y), dst.DevPtr(Z),
 		src.DevPtr(X), src.DevPtr(Y), src.DevPtr(Z),
 		Msat.DevPtr(0), Msat.Mul(0), N, cfg)
+}
+
+// Per-component variant of PrecondBlockSolve: dst_c = pscale * K_b,c^-1 src_c with one factorization per
+// component (factor built with ncf=3). NOT projected perpendicular to m: call PrecondTangent afterwards.
+// One warp per (tile, component). scratch must hold 3 floats per cell of every tile.
+func PrecondBlockSolve3(dst, src, L, scratch, m *data.Slice, Msat MSlice, mesh *data.Mesh,
+	tile [3]int, perm, bw int, nTiles, off [3]int, pscale float32) {
+	util.Argument(dst.NComp() == 3 && src.NComp() == 3)
+	N := mesh.Size()
+	T := nTiles[X] * nTiles[Y] * nTiles[Z]
+	cfg := make1DConf(32 * 3 * T)
+	k_precondblocksolve3_async(dst.DevPtr(X), dst.DevPtr(Y), dst.DevPtr(Z),
+		src.DevPtr(X), src.DevPtr(Y), src.DevPtr(Z),
+		L.DevPtr(0), scratch.DevPtr(0),
+		m.DevPtr(X), m.DevPtr(Y), m.DevPtr(Z),
+		Msat.DevPtr(0), Msat.Mul(0),
+		pscale,
+		N[X], N[Y], N[Z],
+		tile[X], tile[Y], tile[Z], perm, bw,
+		nTiles[X], nTiles[Y], nTiles[Z],
+		off[X], off[Y], off[Z], cfg)
+}
+
+// v -= (v.m) m in place, for non-empty cells. see precond_tangent.cu
+func PrecondTangent(v, m *data.Slice) {
+	util.Argument(v.NComp() == 3 && m.NComp() == 3)
+	N := v.Len()
+	cfg := make1DConf(N)
+	k_precondtangent_async(v.DevPtr(X), v.DevPtr(Y), v.DevPtr(Z),
+		m.DevPtr(X), m.DevPtr(Y), m.DevPtr(Z), N, cfg)
 }

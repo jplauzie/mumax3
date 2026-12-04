@@ -24,7 +24,9 @@ precondblockmatvec(float* __restrict__ dstx, float* __restrict__ dsty, float* __
                    float* __restrict__ Ms_, float Ms_mul,
                    float* __restrict__ aLUT2d, uint8_t* __restrict__ regions,
                    float wx, float wy, float wz, float invscale, float shift,
-                   int Nx, int Ny, int Nz, int tx, int ty, int tz) {
+                   float kx, float ky, float kz,
+                   int Nx, int Ny, int Nz, int tx, int ty, int tz,
+                   int ox, int oy, int oz) {
 
     int ix = blockIdx.x * blockDim.x + threadIdx.x;
     int iy = blockIdx.y * blockDim.y + threadIdx.y;
@@ -37,17 +39,18 @@ precondblockmatvec(float* __restrict__ dstx, float* __restrict__ dsty, float* __
     float3 s0 = make_float3(srcx[I], srcy[I], srcz[I]);
 
     if (!pc_active(mx, my, mz, Ms_, Ms_mul, I)) {
-        dstx[I] = s0.x;
-        dsty[I] = s0.y;
-        dstz[I] = s0.z;
+        // inactive cells are decoupled identity rows: exact inverse of the scaling in precondblocksolve
+        dstx[I] = s0.x * invscale;
+        dsty[I] = s0.y * invscale;
+        dstz[I] = s0.z * invscale;
         return;
     }
 
     float ms = pc_par(Ms_, Ms_mul, I);
     uint8_t r0 = regions[I];
-    int lx = ix % tx;
-    int ly = iy % ty;
-    int lz = iz % tz;
+    int lx = (ix + ox) % tx;   // position inside the (shifted) tile
+    int ly = (iy + oy) % ty;
+    int lz = (iz + oz) % tz;
     float3 sum = make_float3(0.0f, 0.0f, 0.0f);
 
 #define PC_NB(COND, J, WW)                                                   \
@@ -60,16 +63,16 @@ precondblockmatvec(float* __restrict__ dstx, float* __restrict__ dsty, float* __
         }                                                                    \
     }
 
-    PC_NB(lx > 0,                         I - 1,       wx)
+    PC_NB(lx > 0 && ix > 0,                         I - 1,       wx)
     PC_NB(lx < tx - 1 && ix + 1 < Nx,     I + 1,       wx)
-    PC_NB(ly > 0,                         I - Nx,      wy)
+    PC_NB(ly > 0 && iy > 0,                         I - Nx,      wy)
     PC_NB(ly < ty - 1 && iy + 1 < Ny,     I + Nx,      wy)
-    PC_NB(lz > 0,                         I - Nx * Ny, wz)
+    PC_NB(lz > 0 && iz > 0,                         I - Nx * Ny, wz)
     PC_NB(lz < tz - 1 && iz + 1 < Nz,     I + Nx * Ny, wz)
 
-    float dd = d[I] * (1.0f + shift);
+    float sh = 1.0f + shift;
     float inv_ms = 1.0f / ms;
-    dstx[I] = (dd * s0.x - inv_ms * sum.x) * invscale;
-    dsty[I] = (dd * s0.y - inv_ms * sum.y) * invscale;
-    dstz[I] = (dd * s0.z - inv_ms * sum.z) * invscale;
+    dstx[I] = ((d[I] + kx * ms) * sh * s0.x - inv_ms * sum.x) * invscale;
+    dsty[I] = ((d[I] + ky * ms) * sh * s0.y - inv_ms * sum.y) * invscale;
+    dstz[I] = ((d[I] + kz * ms) * sh * s0.z - inv_ms * sum.z) * invscale;
 }

@@ -48,7 +48,8 @@ precondblocksolve(float* __restrict__ dstx, float* __restrict__ dsty, float* __r
                   float pscale, int project,
                   int Nx, int Ny, int Nz,
                   int tx, int ty, int tz, int perm, int bw,
-                  int nTx, int nTy, int nTz) {
+                  int nTx, int nTy, int nTz,
+                  int ox, int oy, int oz) {
 
     int gtid = ( blockIdx.y*gridDim.x + blockIdx.x ) * blockDim.x + threadIdx.x;
     int tile = gtid >> 5;
@@ -61,9 +62,9 @@ precondblocksolve(float* __restrict__ dstx, float* __restrict__ dsty, float* __r
     int tix = tile % nTx;
     int tiy = (tile / nTx) % nTy;
     int tiz = tile / (nTx * nTy);
-    int x0 = tix * tx;
-    int y0 = tiy * ty;
-    int z0 = tiz * tz;
+    int x0 = tix * tx - ox;   // tile origin, shifted by (ox,oy,oz): cells outside the grid are padding
+    int y0 = tiy * ty - oy;
+    int z0 = tiz * tz - oz;
     int n = tx * ty * tz;
     int W = bw + 1;
 
@@ -81,7 +82,7 @@ precondblocksolve(float* __restrict__ dstx, float* __restrict__ dsty, float* __r
         int gz = z0 + lz;
 
         float3 r = make_float3(0.0f, 0.0f, 0.0f);
-        if (gx < Nx && gy < Ny && gz < Nz) {
+        if (gx >= 0 && gy >= 0 && gz >= 0 && gx < Nx && gy < Ny && gz < Nz) {
             int I = (gz * Ny + gy) * Nx + gx;
             r = make_float3(srcx[I], srcy[I], srcz[I]);
             if (pc_active(mx, my, mz, Ms_, Ms_mul, I)) {
@@ -148,7 +149,7 @@ precondblocksolve(float* __restrict__ dstx, float* __restrict__ dsty, float* __r
         int gx = x0 + lx;
         int gy = y0 + ly;
         int gz = z0 + lz;
-        if (gx < Nx && gy < Ny && gz < Nz) {
+        if (gx >= 0 && gy >= 0 && gz >= 0 && gx < Nx && gy < Ny && gz < Nz) {
             int I = (gz * Ny + gy) * Nx + gx;
             bool act = pc_active(mx, my, mz, Ms_, Ms_mul, I);
             float f = pscale;
