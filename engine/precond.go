@@ -14,8 +14,25 @@ package engine
 // bandwidth of the tile matrix (e.g. 8x8x4: bandwidth 32 instead of 64).
 //
 // With MinimizerPrecondOverlap = true a second tiling, shifted by half a tile along every axis that has
-// several tiles, is added and the two preconditioners are averaged (additive Schwarz): every cell then
-// belongs to two blocks with different neighbours, which couples the tiles.
+// several tiles, is added (tilings A and B, with P_A = Kt_A^-1 and P_B = Kt_B^-1, Kt = K/dmin).
+// MinimizerPrecondSchwarz selects how the two are combined; every variant is a fixed symmetric
+// positive definite operator (BB step sizes and the Cayley step need that):
+//   0  additive (default):  P = (P_A + P_B)/2
+//   1  weighted additive:   P = W_A P_A W_A + W_B P_B W_B, with diagonal weights W_k (a smooth partition of
+//                           unity, W_A^2 + W_B^2 = 1, large in the interior of a tile of tiling k and small
+//                           at its boundary, where the truncated tile solve is least accurate).
+//                           W_k^2 ~ u_k, u_k = prod_axes sin(pi (l+1/2)/b)^p, p = MinimizerPrecondWeightPower
+//                           (p = 0 gives W^2 = 1/2 and reproduces variant 0).
+//   2  symmetrized multiplicative (A, B, A): the error propagation is (I-P_A K)(I-P_B K)(I-P_A K), with K the
+//                           full (untruncated) model stiffness. SPD as long as every tile solve is a
+//                           contraction in the K norm (eigenvalues of P_k K in (0,2)). Costs 3 tile solves and
+//                           2 full-K matvecs per application.
+//   3  alternating:         one tiling per step (A on even, B on odd steps; chosen from NSteps, so all
+//                           applications within one step use the same tiling). One tile solve per
+//                           application, but P changes from step to step, which BB does not assume.
+// Variants 1-3 need two tilings (MinimizerPrecondOverlap = true); otherwise variant 0 is used.
+// P^-1 (applyInv) is exact for a single tiling and for variant 3; for variants 0-2 it is only approximate
+// (use MinimizerBB1Torque = true, the default).
 //
 // With MinimizerPrecondCache = true the factorization is kept between Minimize() calls and
 // reused as long as the stiffness field, the exchange table, the mesh and the settings are unchanged.
@@ -34,6 +51,14 @@ import (
 
 const precondMaxTile = 4096 // max cells per tile (sanity limit)
 
+// How the two tilings are combined (MinimizerPrecondSchwarz)
+const (
+	schwarzAdditive       = 0
+	schwarzWeighted       = 1
+	schwarzMultiplicative = 2
+	schwarzAlternate      = 3
+)
+
 var (
 	PrecondExchange    = true  // include exchange self-stiffness
 	PrecondDemag       = true  // include demag self-stiffness (mu0*Ms/3)
@@ -41,7 +66,9 @@ var (
 	PrecondBlock       = 0     // 0: point Jacobi; b>=1: block Jacobi with b x b (x b) tiles
 	PrecondShift       = 1e-3  // relative diagonal shift of the block matrices (regularizes isolated blocks)
 	PrecondCache       = false // keep the block factorization between Minimize() calls (block Jacobi only)
-	PrecondOverlap     = false // add a second, shifted tiling and average the two preconditioners (block Jacobi only)
+	PrecondOverlap     = false // add a second, shifted tiling (block Jacobi only)
+	PrecondSchwarz     = 0     // how the two tilings are combined: 0 additive, 1 weighted additive, 2 symmetrized multiplicative, 3 alternating
+	PrecondWeightPower = 1.0   // exponent p of the partition-of-unity weights (Schwarz variant 1); 0 = uniform 1/2
 	PrecondTensor      = false // per-component stiffness: demag self-term with its axis-dependent factors (needs block >= 1)
 	PrecondForceTensor = false // debug: use the per-component (ncf=3) code path with kd = 0 (must equal ncf=1)
 
@@ -57,12 +84,14 @@ func init() {
 	DeclVar("MinimizerPrecondCache", &PrecondCache, "Reuse the block Jacobi factorization between Minimize() calls while the stiffness field, exchange table and mesh are unchanged (default false)")
 	DeclVar("MinimizerPrecondTensor", &PrecondTensor, "Use the per-component demag self-term mu0*Ms*N_cc in the Minimize preconditioner instead of its scalar average (block Jacobi; uses b=1 if MinimizerPrecondBlock=0). No effect for cubic cells. Default false")
 	DeclVar("MinimizerPrecondForceTensor", &PrecondForceTensor, "Debug: use the per-component kernels with zero tensor correction; must reproduce the scalar preconditioner. Needs block >= 1 (uses 1 if 0)")
-	DeclVar("MinimizerPrecondOverlap", &PrecondOverlap, "Block Jacobi with two overlapping tilings (the second shifted by half a tile) averaged, which couples neighbouring tiles; costs two solves per application (default false)")
+	DeclVar("MinimizerPrecondOverlap", &PrecondOverlap, "Block Jacobi with two overlapping tilings (the second shifted by half a tile), which couples neighbouring tiles; see MinimizerPrecondSchwarz for how they are combined (default false)")
+	DeclVar("MinimizerPrecondSchwarz", &PrecondSchwarz, "How the two overlapping tilings are combined (needs MinimizerPrecondOverlap = true): 0 = additive average (default), 1 = weighted additive (smooth partition of unity, see MinimizerPrecondWeightPower), 2 = symmetrized multiplicative (A,B,A; 3 tile solves and 2 full stiffness matvecs per application), 3 = alternating tilings (one per step; P varies from step to step)")
+	DeclVar("MinimizerPrecondWeightPower", &PrecondWeightPower, "Exponent p of the partition-of-unity weights for MinimizerPrecondSchwarz = 1: W_k^2 ~ prod_axes sin(pi (l+1/2)/b)^p, normalized so that W_A^2 + W_B^2 = 1. p = 0 reproduces the plain additive average; larger p trusts the tile interior more (default 1)")
 	DeclFunc("MinimizerPrecondReset", ResetPrecondCache, "Discard the cached block Jacobi factorization")
 	DeclFunc("MinimizerPrecondSelfTest", PrecondSelfTest, "Self-test of the block Jacobi preconditioner: returns the relative error of P(P^-1 s) - s for a random field s (expect ~1e-6..1e-5). Needs MinimizerPrecondBlock >= 1.")
 	DeclFunc("MinimizerPrecondCompareTest", PrecondCompareTest, "Debug: builds the scalar (ncf=1) and per-component (ncf=3, kd=0) block-1 preconditioners and prints how much apply/applyInv differ on the same random fields; also checks that the ncf=3 apply is deterministic")
 	DeclFunc("MinimizerPerturb", PerturbM, "Diagnostic: add Gaussian noise of standard deviation eps (per component) to the magnetization and renormalize")
-	DeclFunc("MinimizerPrecondSymTest", PrecondSymTest, "Checks that Ms*K is symmetric and prints Rayleigh quotients of K (Euclidean and Ms-weighted)")
+	DeclFunc("MinimizerPrecondSymTest", PrecondSymTest, "Checks that Ms*K is symmetric, prints Rayleigh quotients of K (Euclidean and Ms-weighted), and checks that the assembled preconditioner P (the selected Schwarz variant) is symmetric and positive definite in the Ms-weighted inner product")
 }
 
 // One tiling of the grid: tile origins are shifted by off cells along each axis; nTiles tiles per axis.
@@ -81,7 +110,7 @@ type precond struct {
 
 	// block Jacobi
 	d, scratch   *data.Slice    // stiffness field [T]; solve scratch
-	til          []tiling       // 1 tiling, or 2 with overlap: P = (P_A + P_B)/2, P^-1 ~ (K_A + K_B)/2
+	til          []tiling       // 1 tiling, or 2 with overlap (combined according to mode)
 	tmp          [2]*data.Slice // work space to combine the two tilings
 	ms           cuda.MSlice
 	hasMs        bool
@@ -94,10 +123,25 @@ type precond struct {
 	kd           [3]float32 // extra diagonal per unit Ms for each component (tensor mode)
 	scale, shift float32
 
+	// Schwarz variant (two tilings only)
+	mode int            // schwarzAdditive, ...
+	wpow float64        // weight exponent the weights were built with (mode weighted)
+	wgt  [2]*data.Slice // W_A, W_B (mode weighted), 1 component
+	pin  int            // 0: alternating mode follows the step parity; k+1: always use tiling k (diagnostics)
+
 	// what the factorization was built from (cache validation)
 	size [3]int
 	cell [3]float64
 	lex  [NREGION * (NREGION + 1) / 2]float32
+}
+
+// Tiling used by the alternating variant: normally follows the step parity (NSteps is the same for all
+// applications within one step, so the search direction and the BB step size see the same operator).
+func (pc *precond) curTiling() int {
+	if pc.pin > 0 {
+		return pc.pin - 1
+	}
+	return NSteps & 1
 }
 
 // dst = P_k src for tiling k (one block-Jacobi preconditioner). The per-component variant (ncf=3) is not projected.
@@ -116,16 +160,70 @@ func (pc *precond) matvecTiling(k int, dst, src, m *data.Slice) {
 	cuda.PrecondBlockMatVec(dst, src, pc.d, m, pc.ms, pc.aex, pc.reg, pc.mesh, pc.tile, t.off, 1/pc.scale, pc.shift, pc.kd)
 }
 
+// dst = K src with the full (untruncated) stiffness: a "tile" that spans the whole grid. Same normalization
+// and neighbour rules as matvecTiling, so that P_k K_k = I on the tile interior.
+func (pc *precond) matvecFull(dst, src, m *data.Slice) {
+	cuda.PrecondBlockMatVec(dst, src, pc.d, m, pc.ms, pc.aex, pc.reg, pc.mesh, pc.size, [3]int{}, 1/pc.scale, pc.shift, pc.kd)
+}
+
+// dst = sum_k W_k P_k W_k src (weighted additive Schwarz). Result not projected. dst and src must differ.
+func (pc *precond) applyWeighted(dst, src, m *data.Slice) {
+	for k := 0; k < 2; k++ {
+		cuda.ScaleVec(pc.tmp[0], src, pc.wgt[k])          // W_k src
+		pc.solveTiling(k, pc.tmp[1], pc.tmp[0], m, false) // P_k W_k src
+		if k == 0 {
+			cuda.ScaleVec(dst, pc.tmp[1], pc.wgt[0])
+		} else {
+			cuda.ScaleVec(pc.tmp[0], pc.tmp[1], pc.wgt[1])
+			cuda.Madd2(dst, dst, pc.tmp[0], 1, 1)
+		}
+	}
+}
+
+// dst = P_sym src, symmetrized multiplicative Schwarz (A, B, A) with the full stiffness K for the residuals:
+//
+//	x = P_A r;  x += P_B (r - K x);  x += P_A (r - K x).
+//
+// Result not projected. dst and src must differ.
+func (pc *precond) applyMultiplicative(dst, src, m *data.Slice) {
+	t0, t1 := pc.tmp[0], pc.tmp[1]
+	pc.solveTiling(0, dst, src, m, false)
+	pc.matvecFull(t0, dst, m)
+	cuda.Madd2(t0, src, t0, 1, -1) // r1 = r - K x
+	pc.solveTiling(1, t1, t0, m, false)
+	cuda.Madd2(dst, dst, t1, 1, 1)
+	pc.matvecFull(t0, dst, m)
+	cuda.Madd2(t0, src, t0, 1, -1) // r2 = r - K x
+	pc.solveTiling(0, t1, t0, m, false)
+	cuda.Madd2(dst, dst, t1, 1, 1)
+}
+
 // dst = P src. If project, the result is made perpendicular to m (point Jacobi with a scalar P is already
-// tangent). With two tilings P = (P_A + P_B)/2. dst and src must be different slices.
+// tangent). With two tilings the combination depends on the Schwarz variant (default: (P_A + P_B)/2).
+// dst and src must be different slices.
 func (pc *precond) apply(dst, src, m *data.Slice, project bool) {
 	if pc.block == 0 {
 		cuda.ScaleVec(dst, src, pc.p)
 		return
 	}
-	if len(pc.til) == 1 {
+	switch {
+	case len(pc.til) == 1:
 		pc.solveTiling(0, dst, src, m, project)
-	} else {
+	case pc.mode == schwarzAlternate:
+		pc.solveTiling(pc.curTiling(), dst, src, m, project)
+	case pc.mode == schwarzWeighted:
+		pc.applyWeighted(dst, src, m)
+		if project {
+			cuda.PrecondTangent(dst, m)
+		}
+		return
+	case pc.mode == schwarzMultiplicative:
+		pc.applyMultiplicative(dst, src, m)
+		if project {
+			cuda.PrecondTangent(dst, m)
+		}
+		return
+	default:
 		pc.solveTiling(0, pc.tmp[0], src, m, project)
 		pc.solveTiling(1, pc.tmp[1], src, m, project)
 		cuda.Madd2(dst, pc.tmp[0], pc.tmp[1], 0.5, 0.5)
@@ -135,8 +233,10 @@ func (pc *precond) apply(dst, src, m *data.Slice, project bool) {
 	}
 }
 
-// dst = P^-1 src. With two tilings the inverse of the averaged preconditioner is not available, so the
-// arithmetic mean (K_A + K_B)/2 of the two tile stiffnesses is used (exact if they are equal).
+// dst = P^-1 src. Exact for one tiling and for the alternating variant (the tiling in use). With two tilings
+// combined additively the inverse of the averaged preconditioner is not available, so the arithmetic mean
+// (K_A + K_B)/2 of the two tile stiffnesses is used (exact if they are equal); that is only an approximation
+// for the weighted and the multiplicative variants as well.
 // dst and src must be different slices.
 func (pc *precond) applyInv(dst, src, m *data.Slice) {
 	if pc.block == 0 {
@@ -145,6 +245,10 @@ func (pc *precond) applyInv(dst, src, m *data.Slice) {
 	}
 	if len(pc.til) == 1 {
 		pc.matvecTiling(0, dst, src, m)
+		return
+	}
+	if pc.mode == schwarzAlternate {
+		pc.matvecTiling(pc.curTiling(), dst, src, m)
 		return
 	}
 	pc.matvecTiling(0, pc.tmp[0], src, m)
@@ -231,6 +335,12 @@ func (pc *precond) free() {
 			pc.tmp[i] = nil
 		}
 	}
+	for i := range pc.wgt {
+		if pc.wgt[i] != nil {
+			pc.wgt[i].Free()
+			pc.wgt[i] = nil
+		}
+	}
 	if pc.scratch != nil {
 		pc.scratch.Free()
 		pc.scratch = nil
@@ -262,8 +372,11 @@ func ResetPrecondCache() {
 
 // Is the cached factorization still valid for the freshly computed stiffness field d?
 // The check is exact: same settings, mesh and exchange table, and bitwise-equal d.
-func (pc *precond) matches(d *data.Slice, block, ncf, ntil int, kd [3]float32, size [3]int, mesh *data.Mesh) bool {
+func (pc *precond) matches(d *data.Slice, block, ncf, ntil int, kd [3]float32, size [3]int, mesh *data.Mesh, mode int) bool {
 	if pc.block != block || pc.ncf != ncf || len(pc.til) != ntil || pc.kd != kd || pc.size != size || pc.shift != float32(PrecondShift) {
+		return false
+	}
+	if pc.mode != mode || (mode == schwarzWeighted && pc.wpow != PrecondWeightPower) {
 		return false
 	}
 	if pc.cell != mesh.CellSize() || pc.lex != lex2.lut {
@@ -313,6 +426,49 @@ func blockLayout(b int, N [3]int) (tile, nTiles [3]int, perm, bw int) {
 		}
 		stride *= tile[a]
 	}
+	return
+}
+
+// Partition-of-unity weights W_A, W_B (as 1-component GPU fields) for the weighted additive variant.
+// For tiling k the cell at local tile coordinate l along an axis that differs between the tilings gets
+// g = sin(pi (l+1/2)/b)^p (small near the tile boundary, 1 in the middle); u_k is the product over axes and
+// W_A^2 = u_A/(u_A+u_B), W_B^2 = 1 - W_A^2. Axes along which both tilings coincide (single tile, one cell)
+// cancel. All weights are positive because cell centres never lie on a tile boundary. p = 0 gives 1/sqrt(2).
+func buildSchwarzWeights(size, tile, offB [3]int, p float64) (wa, wb *data.Slice) {
+	var ga, gb [3][]float64
+	for ax := 0; ax < 3; ax++ {
+		ga[ax] = make([]float64, size[ax])
+		gb[ax] = make([]float64, size[ax])
+		active := tile[ax] > 1 && offB[ax] > 0
+		for i := 0; i < size[ax]; i++ {
+			ga[ax][i], gb[ax][i] = 1, 1
+			if active {
+				la := i % tile[ax]
+				lb := (i + offB[ax]) % tile[ax]
+				ga[ax][i] = math.Pow(math.Sin(math.Pi*(float64(la)+0.5)/float64(tile[ax])), p)
+				gb[ax][i] = math.Pow(math.Sin(math.Pi*(float64(lb)+0.5)/float64(tile[ax])), p)
+			}
+		}
+	}
+	ha := data.NewSlice(1, size)
+	hb := data.NewSlice(1, size)
+	a, b := ha.Host()[0], hb.Host()[0]
+	for iz := 0; iz < size[2]; iz++ {
+		for iy := 0; iy < size[1]; iy++ {
+			for ix := 0; ix < size[0]; ix++ {
+				i := (iz*size[1]+iy)*size[0] + ix
+				ua := ga[0][ix] * ga[1][iy] * ga[2][iz]
+				ub := gb[0][ix] * gb[1][iy] * gb[2][iz]
+				w2 := ua / (ua + ub)
+				a[i] = float32(math.Sqrt(w2))
+				b[i] = float32(math.Sqrt(1 - w2))
+			}
+		}
+	}
+	wa = cuda.NewSlice(1, size)
+	wb = cuda.NewSlice(1, size)
+	data.Copy(wa, ha)
+	data.Copy(wb, hb)
 	return
 }
 
@@ -409,8 +565,22 @@ func buildPrecond(size [3]int) *precond {
 		}
 	}
 
+	// how the two tilings are combined
+	mode := PrecondSchwarz
+	if mode < schwarzAdditive || mode > schwarzAlternate {
+		util.Log(fmt.Sprintf("precond: unknown MinimizerPrecondSchwarz=%d (0..3); using the additive variant", mode))
+		mode = schwarzAdditive
+	}
+	if mode != schwarzAdditive && ntil != 2 {
+		util.Log("precond: MinimizerPrecondSchwarz != 0 needs two tilings (MinimizerPrecondBlock >= 2 and MinimizerPrecondOverlap = true); ignoring it")
+		mode = schwarzAdditive
+	}
+	if (mode == schwarzWeighted || mode == schwarzMultiplicative) && !MinimizeBB1Torque && !MinimizeBB2Only {
+		util.Log("precond: WARNING P^-1 is only approximate for this Schwarz variant; set MinimizerBB1Torque = true")
+	}
+
 	// cache hit: keep the factorization, refresh the handles that may have moved
-	if PrecondCache && block > 0 && precondCache != nil && precondCache.matches(d, block, ncf, ntil, kd, size, mesh) {
+	if PrecondCache && block > 0 && precondCache != nil && precondCache.matches(d, block, ncf, ntil, kd, size, mesh, mode) {
 		pc := precondCache
 		cuda.Recycle(d)
 		pc.ms.Recycle()
@@ -512,10 +682,15 @@ func buildPrecond(size [3]int) *precond {
 	pc.cell = mesh.CellSize()
 	pc.lex = lex2.lut
 	pc.til = tilings
+	pc.mode = mode
 	pc.scratch = cuda.NewSlice(1, [3]int{3 * n * nTmax, 1, 1})
 	if ntil == 2 {
 		pc.tmp[0] = cuda.NewSlice(3, size)
 		pc.tmp[1] = cuda.NewSlice(3, size)
+	}
+	if mode == schwarzWeighted {
+		pc.wpow = PrecondWeightPower
+		pc.wgt[0], pc.wgt[1] = buildSchwarzWeights(size, tile, offB, PrecondWeightPower)
 	}
 
 	// pivot statistics: {systems with clamped pivot, clamped pivots, smallest relative pivot}
@@ -546,8 +721,8 @@ func buildPrecond(size [3]int) *precond {
 
 	if MinimizeVerbose {
 		order := "xyz"
-		util.Log(fmt.Sprintf("precond: block=%d tile=%v order=%c%c%c bw=%d tilings=%d offsets=%v systems=%d (%d per tile) factor storage=%.1f MB, smallest relative pivot=%.2e",
-			block, tile, order[perm&3], order[(perm>>2)&3], order[(perm>>4)&3], bw, len(offs), offs, nSys, ncf, float64(nLtot)*4/1e6, minRel))
+		util.Log(fmt.Sprintf("precond: block=%d tile=%v order=%c%c%c bw=%d tilings=%d offsets=%v systems=%d (%d per tile) factor storage=%.1f MB, smallest relative pivot=%.2e, schwarz variant=%d",
+			block, tile, order[perm&3], order[(perm>>2)&3], order[(perm>>4)&3], bw, len(offs), offs, nSys, ncf, float64(nLtot)*4/1e6, minRel, mode))
 	}
 	return pc
 }
@@ -625,6 +800,8 @@ func PerturbM(eps float64) {
 // Also prints the Rayleigh quotients <a,Ka>/<a,a> (Euclidean) and <a,Ms K a>/<a,Ms a> (Ms-weighted).
 // The weighted one must be > 0; the Euclidean one can go negative when Ms varies (block > 1), which
 // would confirm that the unweighted BB dot products are inconsistent with P^-1 = K.
+// Finally the assembled preconditioner P (the selected Schwarz variant; both tilings in turn for the
+// alternating variant) is checked the same way: Ms*P must be symmetric and <a,Ms P a> > 0.
 // Run it several times: it uses fresh random vectors on every call.
 func PrecondSymTest() {
 	if PrecondBlock <= 0 && !PrecondTensor && !PrecondForceTensor {
@@ -676,6 +853,29 @@ func PrecondSymTest() {
 		util.Log(fmt.Sprintf("symtest tiling %d: <b,MsKa>=%g <a,MsKb>=%g (should agree) | Rayleigh Ms-weighted=%g Euclid=%g (should both be >0)",
 			k, lhs, rhs, rqW, rqE))
 	}
+
+	// the assembled preconditioner, not projected (random fields are not tangent)
+	pa, pb := cuda.Buffer(3, size), cuda.Buffer(3, size)
+	defer cuda.Recycle(pa)
+	defer cuda.Recycle(pb)
+	pins := []int{0}
+	if len(pc.til) == 2 && pc.mode == schwarzAlternate {
+		pins = []int{1, 2}
+	}
+	for _, pin := range pins {
+		pc.pin = pin
+		pc.apply(pa, a, m, false)
+		pc.apply(pb, b, m, false)
+		cuda.PrecondMsMul(w1, pa, pc.ms) // Ms P a
+		cuda.PrecondMsMul(w2, pb, pc.ms) // Ms P b
+		lhs := cuda.Dot(w1, b)
+		rhs := cuda.Dot(a, w2)
+		cuda.PrecondMsMul(wa, a, pc.ms)
+		rq := cuda.Dot(w1, a) / cuda.Dot(wa, a)
+		util.Log(fmt.Sprintf("symtest P (schwarz variant %d, tiling pin %d): <b,MsPa>=%g <a,MsPb>=%g (should agree) | Rayleigh <a,MsPa>/<a,Msa>=%g (should be >0)",
+			pc.mode, pin, lhs, rhs, rq))
+	}
+	pc.pin = 0
 }
 
 // Compares the scalar block-Jacobi preconditioner (ncf=1) with the per-component one with kd = 0 (ncf=3),
