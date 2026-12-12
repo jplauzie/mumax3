@@ -3,7 +3,7 @@ package engine
 // Minimize follows the steepest descent method as per Exl et al., JAP 115, 17D118 (2014).
 // Optionally uses a preconditioner P (see precond.go: point or block Jacobi):
 //   search direction  t~ = P t           (t = torque, tangent to m, so t~ stays tangent)
-//   BB1 step:         h = (s . P^-1 s) / (s . y), evaluated as h_used * (s . t_old) / (s . y), since s ~ h_used P t_old
+//   BB1 step:         h = (s . P^-1 s) / (s . y)
 //   BB2 step:         h = (s . y) / (y . P y)
 // where s = m_new - m_old and y = (grad_new - grad_old) = k_old - k_new  (raw, unpreconditioned torques).
 // The BB1 numerator s.P^-1 s is evaluated as h*(s.k_old): the step that was taken is s ~ h P k_old, so
@@ -13,6 +13,7 @@ package engine
 
 import (
 	"math"
+	"sort"
 	"time"
 
 	"github.com/mumax/3/cuda"
@@ -99,9 +100,26 @@ type Minimizer struct {
 	negMax   bool // next step goes to the trust-region boundary (MinimizerBBNegMax)
 }
 
-// Applies the negative-step budget to the BB step size just computed (mini.h): see the header comment.
-// hPrev is the step size that was used in the step just taken.
-func (mini *Minimizer) guardStep(hPrev float32) {
+// Median of the recent positive BB step sizes: the solver's own typical step scale (0 if there is none yet).
+func (mini *Minimizer) hTypical() float32 {
+	n := len(mini.hHist)
+	if n == 0 {
+		return 0
+	}
+	c := make([]float32, n)
+	copy(c, mini.hHist)
+	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
+	return c[n/2]
+}
+
+// MinimizerBBGuard: replace a pathological negative BB step by the typical positive step. Pathological means
+// much larger than the recent typical step (|h| > MinimizerBBNegScale * typical), non-finite, or one more negative
+// step than the budget allows within the recent window. Isolated moderate negative steps are kept. Everything is
+// relative to the solver's own step history, so there is no absolute step-size scale to tune per problem.
+func (mini *Minimizer) guardNegative(hPrev float32) {
+	if !MinimizeBBGuard {
+		return
+	}
 	h := mini.h
 	nonFinite := h != h || math.IsInf(float64(h), 0)
 	neg := h < 0 || nonFinite
