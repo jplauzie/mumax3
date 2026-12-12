@@ -14,8 +14,29 @@ package engine
 // bandwidth of the tile matrix (e.g. 8x8x4: bandwidth 32 instead of 64).
 //
 // With MinimizerPrecondOverlap = true a second tiling, shifted by half a tile along every axis that has
+<<<<<<< Updated upstream
 // several tiles, is added and the two preconditioners are averaged (additive Schwarz): every cell then
 // belongs to two blocks with different neighbours, which couples the tiles.
+=======
+// several tiles, is added (tilings A and B, with P_A = Kt_A^-1 and P_B = Kt_B^-1, Kt = K/dmin), which couples
+// the tiles. The two are combined
+//   additively (default):                      P = (P_A + P_B)/2
+//   multiplicatively (MinimizerPrecondMultiplicative = true, implies the second tiling):
+//                                              symmetrized Schwarz sweep A, B, A with the full model stiffness K
+//                                              for the residuals: x = P_A r; x += P_B (r - K x); x += P_A (r - K x).
+//                                              Costs 3 tile solves and 2 full-K matvecs per application.
+//
+// P is symmetric positive definite (BB step sizes and the Cayley step need that), for any parameters:
+//  - additive: a sum of SPD operators.
+//  - multiplicative: the tile matrix K_k has the same diagonal as K and differs only by the bonds that cross tile
+//    boundaries. Each such bond contributes at most its own diagonal term (2|x_i x_j|/sqrt(Ms_i Ms_j) <=
+//    x_i^2/Ms_i + x_j^2/Ms_j, valid for either sign of the exchange constant), and that term is part of K_k.
+//    Hence K <= 2 K_k, the eigenvalues of P_k K lie in (0, 2], and strictly below 2 as soon as the shift, the
+//    demag self-term or the anisotropy scale adds diagonal. Then G_k = I - P_k K are K-self-adjoint contractions,
+//    the error operator G_A G_B G_A has K-norm < 1, and P = (I - G_A G_B G_A) K^-1 is SPD. This is why
+//    MinimizerPrecondShift must stay > 0.
+// P^-1 is never needed: the BB1 numerator s.P^-1 s is evaluated as h*(s.k_old) (see minimizer.go).
+>>>>>>> Stashed changes
 //
 // With MinimizerPrecondCache = true the factorization is kept between Minimize() calls and
 // reused as long as the stiffness field, the exchange table, the mesh and the settings are unchanged.
@@ -34,6 +55,7 @@ import (
 const precondMaxTile = 4096 // max cells per tile (sanity limit)
 
 var (
+<<<<<<< Updated upstream
 	PrecondExchange = true  // include exchange self-stiffness
 	PrecondDemag    = true  // include demag self-stiffness (mu0*Ms/3)
 	PrecondAnis     = true  // include anisotropy-field stiffness scale (uniaxial + cubic)
@@ -42,6 +64,17 @@ var (
 	PrecondCache    = false // keep the block factorization between Minimize() calls (block Jacobi only)
 	PrecondOverlap  = false // add a second, shifted tiling and average the two preconditioners (block Jacobi only)
 	PrecondTensor   = false // per-component stiffness: demag self-term with its axis-dependent factors (needs block >= 1)
+=======
+	PrecondExchange       = true  // include exchange self-stiffness
+	PrecondDemag          = true  // include demag self-stiffness (mu0*Ms/3)
+	PrecondAnis           = true  // include anisotropy-field stiffness scale (uniaxial + cubic)
+	PrecondBlock          = 0     // 0: point Jacobi; b>=1: block Jacobi with b x b (x b) tiles
+	PrecondShift          = 1e-3  // relative diagonal shift of the block matrices (regularizes isolated blocks; keeps P strictly SPD)
+	PrecondCache          = false // keep the block factorization between Minimize() calls (block Jacobi only)
+	PrecondOverlap        = false // add a second, shifted tiling and average the two preconditioners (block Jacobi only)
+	PrecondMultiplicative = false // combine the two tilings multiplicatively (symmetrized A,B,A sweep); implies the second tiling
+	PrecondTensor         = false // per-component stiffness: demag self-term with its axis-dependent factors (needs block >= 1)
+>>>>>>> Stashed changes
 
 	precondCache *precond // the cached preconditioner, if any
 )
@@ -51,10 +84,14 @@ func init() {
 	DeclVar("MinimizerPrecondAnis", &PrecondAnis, "Include anisotropy term in the Minimize preconditioner (default true)")
 	DeclVar("MinimizerPrecondDemag", &PrecondDemag, "Include demag self-term in the Minimize preconditioner (default true)")
 	DeclVar("MinimizerPrecondBlock", &PrecondBlock, "Minimize preconditioner block size: 0 = point Jacobi, b>=1 = block Jacobi with b x b (x b) tiles (default 0)")
-	DeclVar("MinimizerPrecondShift", &PrecondShift, "Relative diagonal shift of the block Jacobi matrices (default 1e-3)")
+	DeclVar("MinimizerPrecondShift", &PrecondShift, "Relative diagonal shift of the block Jacobi matrices (default 1e-3). Keep it > 0: it guarantees that the preconditioner stays positive definite")
 	DeclVar("MinimizerPrecondCache", &PrecondCache, "Reuse the block Jacobi factorization between Minimize() calls while the stiffness field, exchange table and mesh are unchanged (default false)")
 	DeclVar("MinimizerPrecondTensor", &PrecondTensor, "Use the per-component demag self-term mu0*Ms*N_cc in the Minimize preconditioner instead of its scalar average (block Jacobi; uses b=1 if MinimizerPrecondBlock=0). No effect for cubic cells. Default false")
 	DeclVar("MinimizerPrecondOverlap", &PrecondOverlap, "Block Jacobi with two overlapping tilings (the second shifted by half a tile) averaged, which couples neighbouring tiles; costs two solves per application (default false)")
+<<<<<<< Updated upstream
+=======
+	DeclVar("MinimizerPrecondMultiplicative", &PrecondMultiplicative, "Combine the two overlapping tilings multiplicatively (symmetrized sweep A, B, A with the full stiffness matrix for the residuals) instead of averaging them; implies MinimizerPrecondOverlap. Costs 3 tile solves and 2 stiffness matvecs per application, but converges much faster (default false)")
+>>>>>>> Stashed changes
 	DeclFunc("MinimizerPrecondReset", ResetPrecondCache, "Discard the cached block Jacobi factorization")
 }
 
@@ -67,14 +104,19 @@ type tiling struct {
 
 // Everything the minimizer needs to apply the preconditioner during one Minimize() call.
 type precond struct {
-	block int // 0: point Jacobi (p, pinv); >0: block Jacobi
+	block int // 0: point Jacobi (p); >0: block Jacobi
 
 	// point Jacobi
-	p, pinv *data.Slice
+	p *data.Slice
 
 	// block Jacobi
 	d, scratch   *data.Slice    // stiffness field [T]; solve scratch
+<<<<<<< Updated upstream
 	til          []tiling       // 1 tiling, or 2 with overlap: P = (P_A + P_B)/2, P^-1 ~ (K_A + K_B)/2
+=======
+	til          []tiling       // 1 tiling, or 2 with overlap
+	mult         bool           // two tilings combined multiplicatively (otherwise averaged)
+>>>>>>> Stashed changes
 	tmp          [2]*data.Slice // work space to combine the two tilings
 	ms           cuda.MSlice
 	hasMs        bool
@@ -103,6 +145,7 @@ func (pc *precond) solveTiling(k int, dst, src, m *data.Slice, project bool) {
 	cuda.PrecondBlockSolve(dst, src, t.L, pc.scratch, m, pc.ms, pc.mesh, pc.tile, pc.perm, pc.bw, t.nTiles, t.off, pc.scale, project)
 }
 
+<<<<<<< Updated upstream
 // dst = K_k src for tiling k: the tile-restricted stiffness, the exact inverse of solveTiling.
 func (pc *precond) matvecTiling(k int, dst, src, m *data.Slice) {
 	t := pc.til[k]
@@ -111,6 +154,35 @@ func (pc *precond) matvecTiling(k int, dst, src, m *data.Slice) {
 
 // dst = P src. If project, the result is made perpendicular to m (point Jacobi with a scalar P is already
 // tangent). With two tilings P = (P_A + P_B)/2. dst and src must be different slices.
+=======
+// dst = K src with the full (untruncated) stiffness: a "tile" that spans the whole grid. Same normalization
+// and neighbour rules as the tile matrices, so that those differ from K only by the dropped bonds.
+func (pc *precond) matvecFull(dst, src, m *data.Slice) {
+	cuda.PrecondBlockMatVec(dst, src, pc.d, m, pc.ms, pc.aex, pc.reg, pc.mesh, pc.size, [3]int{}, 1/pc.scale, pc.shift, pc.kd)
+}
+
+// dst = P_sym src, symmetrized multiplicative Schwarz (A, B, A) with the full stiffness K for the residuals:
+//
+//	x = P_A r;  x += P_B (r - K x);  x += P_A (r - K x).
+//
+// Result not projected. dst and src must differ.
+func (pc *precond) applyMultiplicative(dst, src, m *data.Slice) {
+	t0, t1 := pc.tmp[0], pc.tmp[1]
+	pc.solveTiling(0, dst, src, m, false)
+	pc.matvecFull(t0, dst, m)
+	cuda.Madd2(t0, src, t0, 1, -1) // r1 = r - K x
+	pc.solveTiling(1, t1, t0, m, false)
+	cuda.Madd2(dst, dst, t1, 1, 1)
+	pc.matvecFull(t0, dst, m)
+	cuda.Madd2(t0, src, t0, 1, -1) // r2 = r - K x
+	pc.solveTiling(0, t1, t0, m, false)
+	cuda.Madd2(dst, dst, t1, 1, 1)
+}
+
+// dst = P src. If project, the result is made perpendicular to m (point Jacobi with a scalar P is already
+// tangent). With two tilings P is the average (P_A + P_B)/2, or the multiplicative combination.
+// dst and src must be different slices.
+>>>>>>> Stashed changes
 func (pc *precond) apply(dst, src, m *data.Slice, project bool) {
 	if pc.block == 0 {
 		cuda.ScaleVec(dst, src, pc.p)
@@ -118,7 +190,17 @@ func (pc *precond) apply(dst, src, m *data.Slice, project bool) {
 	}
 	if len(pc.til) == 1 {
 		pc.solveTiling(0, dst, src, m, project)
+<<<<<<< Updated upstream
 	} else {
+=======
+	case pc.mult:
+		pc.applyMultiplicative(dst, src, m)
+		if project {
+			cuda.PrecondTangent(dst, m)
+		}
+		return
+	default:
+>>>>>>> Stashed changes
 		pc.solveTiling(0, pc.tmp[0], src, m, project)
 		pc.solveTiling(1, pc.tmp[1], src, m, project)
 		cuda.Madd2(dst, pc.tmp[0], pc.tmp[1], 0.5, 0.5)
@@ -132,10 +214,6 @@ func (pc *precond) free() {
 	if pc.p != nil {
 		pc.p.Free()
 		pc.p = nil
-	}
-	if pc.pinv != nil {
-		pc.pinv.Free()
-		pc.pinv = nil
 	}
 	for i := range pc.til {
 		if pc.til[i].L != nil {
@@ -180,8 +258,13 @@ func ResetPrecondCache() {
 
 // Is the cached factorization still valid for the freshly computed stiffness field d?
 // The check is exact: same settings, mesh and exchange table, and bitwise-equal d.
+<<<<<<< Updated upstream
 func (pc *precond) matches(d *data.Slice, block, ncf, ntil int, kd [3]float32, size [3]int, mesh *data.Mesh) bool {
 	if pc.block != block || pc.ncf != ncf || len(pc.til) != ntil || pc.kd != kd || pc.size != size || pc.shift != float32(PrecondShift) {
+=======
+func (pc *precond) matches(d *data.Slice, block, ncf, ntil int, kd [3]float32, size [3]int, mesh *data.Mesh, mult bool) bool {
+	if pc.block != block || pc.ncf != ncf || len(pc.til) != ntil || pc.mult != mult || pc.kd != kd || pc.size != size || pc.shift != float32(PrecondShift) {
+>>>>>>> Stashed changes
 		return false
 	}
 	if pc.cell != mesh.CellSize() || pc.lex != lex2.lut {
@@ -214,9 +297,6 @@ func tilingCounts(N, tile, off [3]int) (nt [3]int) {
 func blockLayout(b int, N [3]int) (tile, nTiles [3]int, perm, bw int) {
 	for i := 0; i < 3; i++ {
 		tile[i] = precondMin(b, N[i])
-	}
-	if N[2] == 1 {
-		tile[2] = 1
 	}
 	for i := 0; i < 3; i++ {
 		nTiles[i] = (N[i] + tile[i] - 1) / tile[i]
@@ -282,9 +362,14 @@ func buildPrecond(size [3]int) *precond {
 		} else if nx, ny, nz, ok := demagSelfFactors(mesh.CellSize()[0], mesh.CellSize()[1], mesh.CellSize()[2]); !ok {
 			util.Log("precond: could not compute the self demag factors; ignoring MinimizerPrecondTensor")
 		} else if math.Max(math.Abs(nx-1.0/3), math.Max(math.Abs(ny-1.0/3), math.Abs(nz-1.0/3))) < 1e-4 {
+<<<<<<< Updated upstream
 			// cubic cells: the self demag tensor is isotropic, the tensor option has no effect
+=======
+			// cubic cells: the tensor option has no effect
+>>>>>>> Stashed changes
 		} else {
 			ncf = 3
+
 			kd = [3]float32{float32(mag.Mu0 * (nx - 1.0/3)), float32(mag.Mu0 * (ny - 1.0/3)), float32(mag.Mu0 * (nz - 1.0/3))}
 			if block == 0 {
 				block = 1 // point Jacobi through the block code
@@ -292,8 +377,14 @@ func buildPrecond(size [3]int) *precond {
 		}
 	}
 
+<<<<<<< Updated upstream
 	// tilings: tiles of up to `block` cells per axis. With overlap a second tiling, shifted by half a tile along
 	// every axis that has several tiles (a tile spanning a whole axis has no boundary to move), is added.
+=======
+	// tilings: tiles of up to `block` cells per axis. With overlap (or the multiplicative variant) a second
+	// tiling, shifted by half a tile along every axis that has several tiles (a tile spanning a whole axis has
+	// no boundary to move), is added.
+>>>>>>> Stashed changes
 	var tile [3]int
 	var perm, bw int
 	var offB [3]int
@@ -301,7 +392,7 @@ func buildPrecond(size [3]int) *precond {
 	if block > 0 {
 		var nTiles0 [3]int
 		tile, nTiles0, perm, bw = blockLayout(block, size)
-		if PrecondOverlap {
+		if PrecondOverlap || PrecondMultiplicative {
 			for a := 0; a < 3; a++ {
 				if tile[a] > 1 && nTiles0[a] > 1 {
 					offB[a] = tile[a] / 2
@@ -309,12 +400,27 @@ func buildPrecond(size [3]int) *precond {
 			}
 			if offB != ([3]int{}) {
 				ntil = 2
+<<<<<<< Updated upstream
 			}
 		}
 	}
 
 	// cache hit: keep the factorization, refresh the handles that may have moved
 	if PrecondCache && block > 0 && precondCache != nil && precondCache.matches(d, block, ncf, ntil, kd, size, mesh) {
+=======
+			} else {
+				util.Log("precond: overlap requested but there is no axis to shift (tiles of one cell, or one tile along every axis); using one tiling")
+			}
+		}
+	}
+	mult := PrecondMultiplicative && ntil == 2
+	if PrecondMultiplicative && !mult && block == 0 {
+		util.Log("precond: MinimizerPrecondMultiplicative needs block Jacobi (MinimizerPrecondBlock >= 2); ignoring it")
+	}
+
+	// cache hit: keep the factorization, refresh the handles that may have moved
+	if PrecondCache && block > 0 && precondCache != nil && precondCache.matches(d, block, ncf, ntil, kd, size, mesh, mult) {
+>>>>>>> Stashed changes
 		pc := precondCache
 		cuda.Recycle(d)
 		pc.ms.Recycle()
@@ -328,8 +434,12 @@ func buildPrecond(size [3]int) *precond {
 
 	// smallest positive stiffness, used to normalize (one device->host copy)
 	dmin := float32(0)
+<<<<<<< Updated upstream
 	dh := d.HostCopy().Host()[0]
 	for _, v := range dh {
+=======
+	for _, v := range d.HostCopy().Host()[0] {
+>>>>>>> Stashed changes
 		if v > 0 && (dmin == 0 || v < dmin) {
 			dmin = v
 		}
@@ -340,9 +450,7 @@ func buildPrecond(size [3]int) *precond {
 	// no stiffness anywhere: neutral preconditioner P = 1
 	if dmin == 0 {
 		pc.p = cuda.NewSlice(1, size)
-		pc.pinv = cuda.NewSlice(1, size)
 		cuda.Memset(pc.p, 1)
-		cuda.Memset(pc.pinv, 1)
 		cuda.Recycle(d)
 		Ms.Recycle()
 		return pc
@@ -351,14 +459,16 @@ func buildPrecond(size [3]int) *precond {
 	// point Jacobi
 	if block == 0 {
 		pc.p = cuda.NewSlice(1, size)
-		pc.pinv = cuda.NewSlice(1, size)
-		cuda.PrecondFinalize(pc.p, pc.pinv, d, dmin)
+		pinv := cuda.NewSlice(1, size) // P^-1 is not needed, but the kernel writes it
+		cuda.PrecondFinalize(pc.p, pinv, d, dmin)
+		pinv.Free()
 		cuda.Recycle(d)
 		Ms.Recycle()
 		return pc
 	}
 
 	// block Jacobi: one factorization per tiling and tile system
+	// n cells per tile
 	n := tile[0] * tile[1] * tile[2]
 	if n > precondMaxTile {
 		util.Fatal(fmt.Sprintf("MinimizerPrecondBlock=%d: tile has %d cells, max is %d", block, n, precondMaxTile))
@@ -397,6 +507,10 @@ func buildPrecond(size [3]int) *precond {
 	pc.cell = mesh.CellSize()
 	pc.lex = lex2.lut
 	pc.til = tilings
+<<<<<<< Updated upstream
+=======
+	pc.mult = mult
+>>>>>>> Stashed changes
 	pc.scratch = cuda.NewSlice(1, [3]int{3 * n * nTmax, 1, 1})
 	if ntil == 2 {
 		pc.tmp[0] = cuda.NewSlice(3, size)
@@ -423,7 +537,10 @@ func buildPrecond(size [3]int) *precond {
 		util.Log(fmt.Sprintf("precond: WARNING: %d of %d tile systems are not positive definite (%d pivots clamped); block Jacobi may be ineffective there. Try a smaller MinimizerPrecondBlock or a larger MinimizerPrecondShift",
 			int(st[0]), nSys, int(st[1])))
 	}
+<<<<<<< Updated upstream
 
+=======
+>>>>>>> Stashed changes
 	if PrecondCache {
 		precondCache = pc
 	}
