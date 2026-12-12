@@ -1,32 +1,15 @@
 package engine
 
 // Minimize follows the steepest descent method as per Exl et al., JAP 115, 17D118 (2014).
-<<<<<<< Updated upstream
-// Optionally uses a preconditioner P (point or block Jacobi, see precond.go):
-=======
 // Optionally uses a preconditioner P (see precond.go: point or block Jacobi):
->>>>>>> Stashed changes
 //   search direction  t~ = P t           (t = torque, tangent to m, so t~ stays tangent)
 //   BB1 step:         h = (s . P^-1 s) / (s . y), evaluated as h_used * (s . t_old) / (s . y), since s ~ h_used P t_old
 //   BB2 step:         h = (s . y) / (y . P y)
-<<<<<<< Updated upstream
-// where s = m_new - m_old and y = (grad_new - grad_old) = k_old - k_new (raw, unpreconditioned torques).
-//
-// Two safeguards keep the Barzilai-Borwein iteration from running away:
-//   - Rotation cap (MinimizerMaxStep): |h| * max|direction|, about the largest rotation per step in radians, is limited.
-//     The update is only close to the quadratic model BB assumes for small rotations. Without the cap, steps that are
-//     too long make the iteration unstable and the magnetization saturates into a scrambled state.
-//   - Negative BB steps (s.y < 0, negative curvature) move uphill. Isolated ones are used as they are, but after
-//     MinimizerBBNegBudget of them within the last MinimizerBBNegWindow steps, further ones are replaced by |h|: a
-//     downhill step whose length is set by the curvature. A run of uphill steps would otherwise carry the iteration to
-//     a stationary point that is not a minimum, which BB converges to as readily as to a minimum.
-=======
 // where s = m_new - m_old and y = (grad_new - grad_old) = k_old - k_new  (raw, unpreconditioned torques).
 // The BB1 numerator s.P^-1 s is evaluated as h*(s.k_old): the step that was taken is s ~ h P k_old, so
 // P^-1 s ~ h k_old. That needs no P^-1 and is consistent for any P (block, overlapping tilings, multiplicative).
 // With MinimizerWeightedBB every dot product a.b is replaced by sum_i Ms_i a_i.b_i, which is the
 // energy-metric version of the same formulas (identical if Ms is uniform; also applies with P = 1).
->>>>>>> Stashed changes
 
 import (
 	"math"
@@ -41,12 +24,6 @@ var (
 	StopMaxDm             float64 = 1e-6  // stop minimizer if sampled dm is smaller than this
 	MinimizeWallClockTime float64 = -1.0  // wall-clock time limit for minimization
 	MinimizeConverged     bool            // true if minimize converged, and false if the maximum wall-clock time is reached
-<<<<<<< Updated upstream
-	MinimizePrecond       bool    = false // use the (point or block Jacobi) preconditioner in Minimize
-	MinimizeMaxStep       float64 = 0.5   // limit |h|*max|direction| (about the largest rotation per step, in radians) to this value; 0 disables the cap
-	MinimizeNegBudget     int     = 2     // negative BB steps used as they are within MinimizeNegWindow steps; further ones become |h|. 0: always |h|. < 0: keep every negative step
-	MinimizeNegWindow     int     = 50    // window length (steps) of the negative-step budget
-=======
 	MinimizePrecond       bool    = false // use a preconditioner in Minimize (see MinimizerPrecondBlock etc. in precond.go)
 	MinimizeWeightedBB    bool    = true  // weight the Barzilai-Borwein dot products by Ms (only matters if Ms varies)
 	MinimizeBBSafeguard   bool    = false // if the Barzilai-Borwein step size is not positive and finite, keep the previous one
@@ -58,7 +35,6 @@ var (
 	MinimizeBBNegBudget   int     = 2     // guard: at most this many negative steps are used within the last MinimizerBBNegWindow steps; < 0 disables this test
 	MinimizeBBNegWindow   int     = 50    // guard: window length (steps) of the negative-step budget
 	MinimizeMaxStep       float64 = 0     // if > 0: limit |h|*max|direction| (about the largest rotation per step, in radians) to this value
->>>>>>> Stashed changes
 )
 
 func init() {
@@ -66,12 +42,6 @@ func init() {
 	DeclVar("MinimizerStop", &StopMaxDm, "Stopping max dM for Minimize")
 	DeclVar("MinimizerSamples", &DmSamples, "Number of max dM to collect for Minimize convergence check.")
 	DeclVar("MinimizeWallClockTime", &MinimizeWallClockTime, "Wall-clock time limit (seconds) for Minimize that will interrupt the minimization if exceeded. Set to -1 (default) to disable. An interrupted minimization does not guarantee a correct solution.")
-<<<<<<< Updated upstream
-	DeclVar("MinimizerPrecond", &MinimizePrecond, "Use a diagonal (Jacobi) or block-Jacobi preconditioner in Minimize (default false)")
-	DeclVar("MinimizerMaxStep", &MinimizeMaxStep, "Limit the step so that |h|*max|direction| (about the largest rotation angle per step in radians) does not exceed this value; the sign of h is kept (default 0.5, 0 = off)")
-	DeclVar("MinimizerBBNegBudget", &MinimizeNegBudget, "Negative Barzilai-Borwein steps (negative curvature, uphill) are used as they are, up to this many within the last MinimizerBBNegWindow steps; further ones are replaced by their absolute value, a curvature-scaled downhill step. 0 = always use the absolute value, < 0 = keep every negative step (default 2)")
-	DeclVar("MinimizerBBNegWindow", &MinimizeNegWindow, "Window length in steps of MinimizerBBNegBudget (default 50)")
-=======
 	DeclVar("MinimizerPrecond", &MinimizePrecond, "Use a preconditioner in Minimize: point Jacobi by default, block Jacobi with MinimizerPrecondBlock >= 2 (default false)")
 	DeclVar("MinimizerWeightedBB", &MinimizeWeightedBB, "Weight the Barzilai-Borwein dot products by Ms, i.e. use the energy metric (default true). No effect if Ms is uniform.")
 	DeclVar("MinimizerBBSafeguard", &MinimizeBBSafeguard, "Keep the previous step size when the Barzilai-Borwein step is not positive and finite (default false)")
@@ -83,7 +53,6 @@ func init() {
 	DeclVar("MinimizerBBNegBudget", &MinimizeBBNegBudget, "MinimizerBBGuard: maximum number of negative steps used within the last MinimizerBBNegWindow steps (default 2; < 0 disables the test)")
 	DeclVar("MinimizerBBNegWindow", &MinimizeBBNegWindow, "MinimizerBBGuard: window length in steps for MinimizerBBNegBudget (default 50)")
 	DeclVar("MinimizerMaxStep", &MinimizeMaxStep, "If > 0, limit the step so that |h|*max|direction| (about the largest rotation angle per step in radians) does not exceed this value; the sign of h is kept (default 0 = off)")
->>>>>>> Stashed changes
 }
 
 // fixed length FIFO. Items can be added but not removed
@@ -117,17 +86,6 @@ func (r *fifoRing) Max() float64 {
 }
 
 type Minimizer struct {
-<<<<<<< Updated upstream
-	k      *data.Slice // raw (unpreconditioned) torque saved to calculate time step
-	lastDm fifoRing
-	h      float32
-	pc     *precond // preconditioner (point or block Jacobi). nil = disabled
-
-	// negative-step budget: which of the last MinimizeNegWindow steps used a negative h
-	negRing []bool
-	negPos  int
-	negCnt  int
-=======
 	k        *data.Slice // raw (unpreconditioned) torque saved to calculate time step
 	lastDm   fifoRing
 	h        float32
@@ -139,7 +97,6 @@ type Minimizer struct {
 	negPos   int
 	negCnt   int  // negative steps used within the window
 	negMax   bool // next step goes to the trust-region boundary (MinimizerBBNegMax)
->>>>>>> Stashed changes
 }
 
 // Applies the negative-step budget to the BB step size just computed (mini.h): see the header comment.
@@ -147,41 +104,6 @@ type Minimizer struct {
 func (mini *Minimizer) guardStep(hPrev float32) {
 	h := mini.h
 	nonFinite := h != h || math.IsInf(float64(h), 0)
-<<<<<<< Updated upstream
-
-	// a non-finite step size is never usable: fall back to the previous step (or a small start value)
-	if nonFinite {
-		if !(hPrev > 0) {
-			hPrev = 1e-4
-		}
-		mini.h = hPrev
-		h = hPrev
-	}
-
-	neg := h < 0
-	if MinimizeNegBudget >= 0 {
-		if neg && mini.negCnt >= MinimizeNegBudget {
-			mini.h = -h // downhill step with the length that the curvature estimate gives
-			neg = false
-		}
-		w := MinimizeNegWindow
-		if w < 1 {
-			w = 1
-		}
-		if len(mini.negRing) != w {
-			mini.negRing = make([]bool, w)
-			mini.negPos = 0
-			mini.negCnt = 0
-		}
-		if mini.negRing[mini.negPos] {
-			mini.negCnt--
-		}
-		mini.negRing[mini.negPos] = neg
-		if neg {
-			mini.negCnt++
-		}
-		mini.negPos = (mini.negPos + 1) % w
-=======
 	neg := h < 0 || nonFinite
 	if neg {
 		ref := mini.hTypical()
@@ -229,7 +151,6 @@ func (mini *Minimizer) noteStep(hRaw float32) {
 		if len(mini.hHist) > 16 {
 			mini.hHist = mini.hHist[1:]
 		}
->>>>>>> Stashed changes
 	}
 }
 
@@ -258,9 +179,6 @@ func (mini *Minimizer) Step() {
 		mini.pc.apply(dir, k, m, true)
 	}
 
-<<<<<<< Updated upstream
-	// rotation cap: |h|*|dir| is about the rotation angle in radians. The sign of h is kept.
-=======
 	// negative curvature on the previous step (MinimizerBBNegMax): go to the trust-region boundary
 	if mini.negMax {
 		if dmax := cuda.MaxVecNorm(dir); dmax > 0 {
@@ -271,7 +189,6 @@ func (mini *Minimizer) Step() {
 
 	// optional trust region: limit the rotation per step (|h|*|dir| is about the rotation angle in radians).
 	// The sign of h is kept, so negative BB steps (escape from a saddle) still work, but their size is bounded.
->>>>>>> Stashed changes
 	if MinimizeMaxStep > 0 {
 		if dmax := cuda.MaxVecNorm(dir); dmax > 0 && math.Abs(float64(h))*dmax > MinimizeMaxStep {
 			h = float32(math.Copysign(MinimizeMaxStep/dmax, float64(h)))
@@ -288,11 +205,7 @@ func (mini *Minimizer) Step() {
 	torqueFn(k)
 	setMaxTorque(k) // report to user
 
-<<<<<<< Updated upstream
-	// just to make the following readable. k0 keeps the old torque.
-=======
 	// just to make the following readable. k0 keeps the old torque (needed for the BB1 numerator).
->>>>>>> Stashed changes
 	dm := m0
 	dk := cuda.Buffer(3, size)
 	defer cuda.Recycle(dk)
@@ -306,23 +219,6 @@ func (mini *Minimizer) Step() {
 	mini.lastDm.Add(max_dm)
 	setLastErr(mini.lastDm.Max()) // report maxDm to user as LastErr
 
-<<<<<<< Updated upstream
-	// adjust next time step: BB1 on even steps, BB2 on odd steps
-	var nom, div float32
-	if mini.pc == nil {
-		if NSteps%2 == 0 {
-			nom = cuda.Dot(dm, dm)
-			div = cuda.Dot(dm, dk)
-		} else {
-			nom = cuda.Dot(dm, dk)
-			div = cuda.Dot(dk, dk)
-		}
-	} else if NSteps%2 == 0 {
-		// P^-1 s = h*t_old, so s.P^-1 s = h*(s.t_old): no inverse of the preconditioner is needed. h is the step
-		// actually used (after the cap).
-		nom = h * cuda.Dot(dm, k0)
-		div = cuda.Dot(dm, dk)
-=======
 	// adjust next time step
 	// dot(a, b) = sum_i a_i.b_i, or sum_i Ms_i a_i.b_i with MinimizerWeightedBB (energy metric)
 	var wbuf *data.Slice
@@ -353,18 +249,12 @@ func (mini *Minimizer) Step() {
 		// possibly capped). No P^-1 needed, and consistent for any P.
 		nom = h * dot(dm, k0)
 		div = dot(dm, dk)
->>>>>>> Stashed changes
 	} else {
 		tmp := cuda.Buffer(3, size)
 		defer cuda.Recycle(tmp)
 		mini.pc.apply(tmp, dk, m, false) // P y
-<<<<<<< Updated upstream
-		nom = cuda.Dot(dm, dk)
-		div = cuda.Dot(dk, tmp)
-=======
 		nom = dot(dm, dk)
 		div = dot(dk, tmp)
->>>>>>> Stashed changes
 	}
 
 	hPrev := h
@@ -373,9 +263,6 @@ func (mini *Minimizer) Step() {
 	} else { // in case of division by zero
 		mini.h = 1e-4
 	}
-<<<<<<< Updated upstream
-	mini.guardStep(hPrev)
-=======
 	hRaw := mini.h // the raw BB estimate, before any safeguard changes it
 	if mini.h <= 0 || mini.h != mini.h || math.IsInf(float64(mini.h), 0) {
 		// negative curvature along the step (or a breakdown of the formula)
@@ -391,7 +278,6 @@ func (mini *Minimizer) Step() {
 
 	mini.guardNegative(hPrev)
 	mini.noteStep(hRaw)
->>>>>>> Stashed changes
 
 	M.normalize()
 
@@ -465,8 +351,6 @@ func Minimize() bool {
 		// built once per Minimize() call: parameters/geometry may have changed since the last call
 		mini.pc = buildPrecond(M.Buffer().Size())
 		defer releasePrecond(mini.pc)
-<<<<<<< Updated upstream
-=======
 	}
 	if MinimizeWeightedBB {
 		ms := Msat.MSlice()
@@ -476,7 +360,6 @@ func Minimize() bool {
 			mini.ms, mini.weighted = ms, true
 			defer ms.Recycle()
 		}
->>>>>>> Stashed changes
 	}
 	stepper = &mini
 
@@ -488,10 +371,6 @@ func Minimize() bool {
 	pause = true
 	// if the loop ended because of convergence, then MinimizeConverged is true. If the loop ended because of wall-clock time, then MinimizeConverged is false.
 	MinimizeConverged = !(mini.lastDm.count < DmSamples || mini.lastDm.Max() > StopMaxDm)
-<<<<<<< Updated upstream
-
-=======
->>>>>>> Stashed changes
 	stepper.Free()
 	return MinimizeConverged
 }
