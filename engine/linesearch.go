@@ -21,6 +21,45 @@ const (
 	lsNoProgress = 6  // cstep failed, or trial left the bracket
 )
 
+// lsCayley selects the curve the line search moves along.
+//
+//	false: straight line, m(α) = normalize(m0 + α s)
+//	true:  Cayley curve (the one cuda.Minimize uses for the BB step),
+//	       m(α) = ((4 - α²|s|²) m0 + 4α s) / (4 + α²|s|²), an exact rotation by 2·atan(α|s|/2).
+//
+// It changes the trial-point generator (lsMoveTo), the slope kernel (lsSlopeAt) and the
+// angle cap in MTlinesearch. The Cayley curve assumes s·m0 = 0 per cell (s tangent to m0):
+// true for the SD torque, and ensured for L-BFGS by projecting the direction each iteration.
+// Package-level so it can be flipped in one place (make it a var to A/B test without recompiling).
+const lsCayley = false
+
+// lsEval evaluates the objective along the search curve. It must move M to the trial point
+// at the given step, normalize it, refresh whatever gradient buffer the caller keeps, and
+// return φ(step) and φ'(step) (the slope already includes the cell-volume factor).
+// MTlinesearch itself never touches M or any gradient: on return M and the caller's gradient
+// buffer correspond to the last step passed to eval, which is the returned newStep unless the
+// search failed (see MTlinesearch).
+type lsEval func(step float64) (f, slope float64)
+
+// lsMoveTo sets M to the trial point at step along s from m0 (m0 and s are not modified).
+// M is normalized by the caller's energy/gradient evaluation.
+func lsMoveTo(m0, s *data.Slice, step float64) {
+	if lsCayley {
+		cuda.Minimize(M.Buffer(), m0, s, float32(step))
+	} else {
+		cuda.Madd2(M.Buffer(), m0, s, 1.0, float32(step)) // M = m0 + step*s
+	}
+}
+
+// lsSlopeAt returns φ'(step) along the active curve, V·Σ Ms (g · dm/dα), where g is the gradient
+// (positive, = -torque) evaluated at the trial point. V is applied on the host in float64.
+func lsSlopeAt(g, m0, s *data.Slice, ms cuda.MSlice, V, step float64) float64 {
+	if lsCayley {
+		return V * cuda.SlopeAlongCayley(g, m0, s, ms, float32(step))
+	}
+	return V * cuda.SlopeAlongLine(g, m0, s, ms, float32(step))
+}
+
 // line-search machinery (strong-Wolfe) shared between LBFGSMinimizer and the steepest-descent Minimizer's inexact-line-search steps.
 // implementation largely follows MINPACK-2's dcstep and dcsrch (Moré & Thuente, ACM TOMS 20(3), 1994).
 
@@ -37,14 +76,16 @@ func cubicCoeffs(fa, da, sa, fb, db, sb float64) (theta, gamma float64) {
 
 // Given the two current bracket endpoints and a newly evaluated trial point t, update the bracket and propose a next trial step.
 // stpmin/stpmax are NOT a global clamp, they only bound the step while extrapolating (unbracketed cases 3 and 4)
-func cstep(bestpoint, otherendpoint, trialpoint lsPoint, bracketed bool, stpmin, stpmax, fnoise float64) (newBestPoint, newOtherEndPoint lsPoint, newStep float64, newIsBracketed bool, casecode int) {
+// fref is the lowest function value seen in the search (in the same function, φ or ψ, as the points);
+// a trial only counts as "higher" if it is above both the best point and fref + fnoise.
+func cstep(bestpoint, otherendpoint, trialpoint lsPoint, bracketed bool, stpmin, stpmax, fref, fnoise float64) (newBestPoint, newOtherEndPoint lsPoint, newStep float64, newIsBracketed bool, casecode int) {
 
 	// check: 1) bracketed, 2) min<step<max, 3) slope points toward trial, 4) stepmax>stepmin
 	if (bracketed && ((trialpoint.step <= math.Min(bestpoint.step, otherendpoint.step)) || (trialpoint.step >= math.Max(bestpoint.step, otherendpoint.step)))) || (bestpoint.slope*(trialpoint.step-bestpoint.step) >= 0.0) || (stpmax < stpmin) {
 		return bestpoint, otherendpoint, trialpoint.step, bracketed, 0
 	}
 
-	higher := trialpoint.f > bestpoint.f+fnoise
+	higher := trialpoint.f > bestpoint.f && trialpoint.f > fref+fnoise
 	sgnd := trialpoint.slope * (bestpoint.slope / math.Abs(bestpoint.slope))
 	var chosenstep, cubicstep, quadstep float64
 
@@ -166,22 +207,31 @@ func cstep(bestpoint, otherendpoint, trialpoint lsPoint, bracketed bool, stpmin,
 }
 
 // Moré-Thuente line search (Moré & Thuente, ACM TOMS 20(3), 1994; MINPACK-2).
-// Along direction s from base point m0, define
+// Along a direction s from base point m0, define
 //
-//	φ(α)  = E(normalize(m0 + α s)),    φ'(α) = g(α)·s
+//	φ(α)  = E(m(α)),    φ'(α) = dE/dα
 //
-// and look for α satisfying the strong Wolfe conditions
+// (m(α) is the active trial curve, see lsCayley) and look for α satisfying the strong Wolfe conditions
 //
 //	φ(α)  ≤ φ(0) + μ α φ'(0)     sufficient decrease,  μ = ftol
 //	|φ'(α)| ≤ η |φ'(0)|          curvature,            η = gtol
 //
-// On entry g holds the gradient at m0 and f0 = φ(0). evalEG moves nothing
-// itself: this function sets M = m0 + step*s, then evalEG normalizes M, writes
-// the gradient into g, and returns the energy. On return M, g and the returned
-// energy correspond to the returned step. step0 is the first trial step;
-// maxStepAngle (degrees, <=0 disables) caps how far any cell's m may rotate.
-func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 float64, s *data.Slice,
-	evalEG func(*data.Slice) float64, verbose int, maxStepAngle float64, eScale float64) (newF, newStep float64, info int) {
+// The caller supplies f0 = φ(0), slope0 = φ'(0) (must be negative) and eval(step) -> (φ, φ'):
+// eval moves M to the trial point, evaluates energy and gradient there and computes the slope
+// (see lsEval). This function never touches M or the gradient itself. On return, M and the
+// caller's gradient correspond to the last evaluated step; the returned energy and step
+// describe that point. If newStep == 0 or info is not lsConverged/lsAtMaxStep the search
+// failed and M/gradient may be at a trial point: callers must restore them.
+// step0 is the first trial step; maxStepAngle (degrees, <=0 disables) caps how far any
+// cell's m may rotate; maxDirNorm is max|s| over cells.
+// approxNoise enables the Hager-Zhang approximate-Wolfe acceptance (SIOPT 2005): if > 0, a trial
+// with f <= f0 + approxNoise*fnoise and a flattened slope is accepted even when Armijo fails by
+// less than that. 0 disables it (exact previous behavior); SD passes 0. See the note at the test.
+// fBest is the lowest accepted energy of the whole run (not just of this search) and approxCeil (> 0)
+// adds a second, global limit to that acceptance: f <= fBest + approxCeil*approxNoise*fnoise. Without it
+// the allowance restarts from f0 at every step, so energy could drift upward over many steps.
+// approxCeil <= 0 disables the ceiling. It only gates the approximate-Wolfe acceptance, not Armijo.
+func MTlinesearch(f0, slope0, maxDirNorm, step0 float64, eval lsEval, verbose int, maxStepAngle float64, eScale float64, approxNoise, fBest, approxCeil float64) (newF, newStep float64, info int) {
 
 	const (
 		// these are all tunable
@@ -192,7 +242,12 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		maxEvals     = 20
 		bracketTol   = 1e-7 // stop when bracket width <= bracketTol * upper end, floored at 4*f32eps
 		// Hager-Zhang approximate-Wolfe slope bound: φ'(α) ≤ (2μ-1)φ'(0). Note 2μ-1 < 0 here.
-		//approxSlopeCoef = 2*ftol - 1
+		approxSlopeCoef = 2*ftol - 1
+
+		// Largest displacement α|s| considered. For the Cayley curve the rotation
+		// 2*atan(α|s|/2) saturates at π, so beyond α|s| ~ 1e2 a larger step adds nothing; for the
+		// straight curve the trial point on the sphere has saturated by ~1e3. One value serves both.
+		maxDisp = 1e3
 	)
 
 	if !(step0 > 0) || math.IsInf(step0, 0) { // also catches NaN
@@ -202,13 +257,8 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		return f0, 0, lsNoProgress
 	}
 
-	ms := Msat.MSlice()
-	defer ms.Recycle()
-	V := cellVolume() // applied on the host in float64; keeps ~1e-26 out of float32
-
-	// slope0= Σ V·M_s·g·s at step 0 (|m0| = 1, so the 1/|x| factor is 1)
-	// slope0= g.s is φ'(0); must be negative (s is a descent direction)
-	slope0 := V * cuda.SlopeAlongLine(g, m0, s, ms, 0)
+	// slope0 = φ'(0) = V Σ Ms g·s at step 0 (|m0| = 1, so the 1/|x| factor is 1); must be negative
+	// (s is a descent direction)
 	if !(slope0 < 0) { // also catches NaN
 		if verbose > 0 {
 			fmt.Printf("WARNING: linesearch (Wolfe): no descent %e\n", slope0)
@@ -219,27 +269,34 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		fmt.Printf("ls entry: f0=%e slope0=%e step0=%e maxDirNorm=%e\n", f0, slope0, step0, maxDirNorm)
 	}
 
-	// Step cap from max rotation angle. maxDirNorm is max|s| over cells
-	// s is ~tangent to m, so a step α rotates a cell by atan(α|s|); hence α_max = tan(angle)/max|s|.
+	// Step limits, as limits on the displacement α|s| so they mean the same thing whatever the
+	// direction scale. maxDirNorm is max|s| over cells.
 	// Fallback limits if the direction norm is unknown. With maxDirNorm known, limit the
 	// displacement step*|s| instead of step itself: below ~4 float32 ulps of |m|=1 the
 	// move is rounded away, and above ~1e3 displacement the trial point on the sphere has saturated
 	// MT suggest α_max = (φ_min − φ(0)) / (μ φ'(0)) for φ bounded below, unused since our displacement/angle caps are stricter.
-	minStep := 1e-15 // MT's stpmin: fixed, independent of step0 and maxDirNorm
+	minStep := 1e-15 // MT's stpmin: scaled by 1/maxDirNorm below when the direction norm is known
 	maxStep := 1e15
 	if maxDirNorm > 0 {
-		maxStep = 1e3 / maxDirNorm
+		minStep = 1e-15 / maxDirNorm
+		maxStep = maxDisp / maxDirNorm
 	}
 
-	// Angle cap. s is ~tangent to m, so a step α rotates a cell by atan(α|s|);
-	// hence α_max = tan(angle)/max|s|. maxAngleLimit keeps tan finite
-	// TODO(revisit): the cap formula changes under a sphere-curve search (see note above)
+	// Angle cap. For the straight curve s is ~tangent to m, so a step α rotates a cell by
+	// atan(α|s|); hence α_max = tan(angle)/max|s|. For the Cayley curve the rotation is exactly
+	// 2·atan(α|s|/2), so α_max = 2·tan(angle/2)/max|s|. maxAngleLimit keeps tan finite
 	const maxAngleLimit = 89.0
 	effAngle := 0.0 // effective angle cap in degrees; 0 means no angle cap
 	angleCapped := false
 	if maxStepAngle > 0 && maxDirNorm > 0 {
 		effAngle = math.Min(maxStepAngle, maxAngleLimit)
-		if capStep := math.Tan(effAngle*math.Pi/180.0) / maxDirNorm; capStep < maxStep {
+		var capStep float64
+		if lsCayley {
+			capStep = 2.0 * math.Tan(0.5*effAngle*math.Pi/180.0) / maxDirNorm
+		} else {
+			capStep = math.Tan(effAngle*math.Pi/180.0) / maxDirNorm
+		}
+		if capStep < maxStep {
 			maxStep = capStep
 			angleCapped = true
 		}
@@ -258,6 +315,8 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 	// contains a point satisfying the strong Wolfe conditions.
 	bestPoint := lsPoint{0, f0, slope0}
 	otherEndPoint := bestPoint
+	fLow := f0   // lowest φ seen in this search (noise-robust reference for the "higher" tests)
+	psiLow := f0 // lowest ψ seen (toPsi does not subtract f0, so ψ(0) = f0)
 
 	step := step0
 	bracketed, stage1 := false, true
@@ -297,7 +356,7 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		// warning: step stays float64 and must not be overwritten with a
 		// float32-rounded value after this line: the step == maxStep / step == minStep tests
 		// in the info block rely on the clamp assigning the limits exactly. The float32 cast
-		// happens only at the use sites (Madd2, SlopeAlongLine).
+		// happens only at the use sites (lsMoveTo, lsSlopeAt).
 		step = math.Min(math.Max(step, minStep), maxStep)
 		if verbose > 1 && angleCapped && step == maxStep {
 			fmt.Printf("linesearch: step clamped by angle cap (%.2f deg)\n", effAngle)
@@ -320,6 +379,11 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 			step = bestPoint.step
 		}
 
+		// NOTE: the "search along a curve on the sphere" idea (previously a TODO here) is now
+		// implemented behind lsCayley; the trial-point generator and the matching slope live in the
+		// eval callback (lsMoveTo / lsSlopeAt), and the angle cap above follows the active curve.
+		// The original notes are kept below for the remaining open points.
+		//
 		// TODO(revisit): search along a curve on the sphere instead of normalize(base + α·dir).
 		//
 		// Currently the trial point is the straight line x(α) = base + α·dir, projected
@@ -330,12 +394,8 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		//
 		// This is an exact rotation by 2·atan(α|t|/2). It agrees with the current curve
 		// to first order, so φ'(0) = g·t is unchanged, but the curves diverge at large α.
-		// Candidate slope (derive and FD-check before trusting; uses g·m = 0 at the trial point):
-		//
-		//	φ'(α) = V·Σ Ms·(4 g·t - 2α|t|² g·m0) / (4 + α²|t|²)
-		//
-		// It has the same inputs as the current slope kernel, drops rsqrtf and |x|, and
-		// adds one dot product.
+		// (The slope formula that was sketched here was not equivalent; the implemented one is
+		//  φ'(α) = V·Σ 4·Ms·[(4 - α²|s|²)(g·s) - 4α|s|²(g·m0)] / (4 + α²|s|²)², see cuda/reduceslopecayley.cu.)
 		//
 		// What it would improve:
 		//
@@ -355,10 +415,8 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		//   - Same cleaner angle cap as above.
 		//   - Requires a tangent direction. The two-loop recursion mixes history vectors from
 		//     other points, so dir is generally NOT tangent to base. Project once per
-		//     iteration, dir_t = dir - (dir·m)·m, before the search. This leaves φ'(0)
-		//     unchanged since g·m = 0 implies g·dir_t = g·dir. Without projection |m| != 1
-		//     and the slope formula above is wrong. Needs a new trial-point kernel (SD can
-		//     reuse minimize).
+		//     iteration, dir_t = dir - (dir·m)·m, before the search (done in LBFGSMinimizer.Step).
+		//     This leaves φ'(0) unchanged since g·m = 0 implies g·dir_t = g·dir.
 		//   - Keep M.normalize() in evalEG as float32 insurance (becomes a near no-op).
 		//
 		// Related, larger design question (separate change): vector transport of the L-BFGS
@@ -367,17 +425,13 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		// simplest transport is to project each stored vector onto the current tangent space
 		// (v -> v - (v·m)·m) before use, or at insertion time. Related: y = grad - grad_old
 		// mixes gradients from different tangent spaces, and s = M - x_old is a chord, not a
-		// tangent vector. Also, the history uses the unweighted g, not the V·Ms-weighted
-		// gradient, so it is not a quasi-Newton model of f (see the weighted-metric item).
+		// tangent vector. (The history now uses the Ms-weighted inner product, so it is a
+		// quasi-Newton model of the weighted gradient.)
 		//
 		// Suggested order: do SD first (nearly free, removes a real inconsistency), measure
 		// iteration counts before/after in isolation, then L-BFGS, then consider transport.
-		// Not done yet because the current formulation is validated (FD/slope ≈ 1.000) and
-		// this touches the kernel, both callers and the cap logic together.
-		cuda.Madd2(M.Buffer(), m0, s, 1.0, float32(step)) // M = m0 + step*s
-		f := evalEG(g)                                    // normalizes M, fills g, returns E
+		f, slope := eval(step) // moves M, normalizes it, fills the caller's gradient, returns E and φ'
 		numEvals++
-		slope := V * cuda.SlopeAlongLine(g, m0, s, ms, float32(step))
 
 		if verbose > 1 {
 			fmt.Printf("ls trial %d: step=%e dE=%e FD=%e slope=%e FD/slope=%e\n",
@@ -392,7 +446,7 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 			}
 			if step == bestPoint.step || numEvals >= maxEvals {
 				// Nothing finite left to try. M and g are NOT restored here: callers must
-				// restore M (SD_linesearch does).
+				// restore M (SD_linesearch and LBFGSMinimizer.Step do).
 				return f0, 0, lsNoProgress
 			}
 			step = bestPoint.step + 0.25*(step-bestPoint.step)
@@ -406,6 +460,16 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		// whose energy decrease is below float32 resolution, where Armijo can't pass.
 		//approxWolfe := f <= f0+fnoise && approxSlopeCoef*slope0 >= slope // Hager-Zhang approximate Wolfe
 		//^-- double check if HZ is needed, fnoise might already handle this
+		// Result of that check: with the same fnoise as the Armijo slack, the approximate test differs from
+		// Armijo only by the term mu*alpha*|phi'(0)| (~1e-4 of the predicted decrease), which is far below
+		// fnoise near the energy floor, so it was effectively a no-op there. To rescue steps whose energy
+		// change is several float32 quanta, the energy tolerance of this test is approxNoise*fnoise.
+		// Only energy is loosened: the strong curvature test (slope) is still required below.
+		approxWolfe := approxNoise > 0 && f <= f0+approxNoise*fnoise && approxSlopeCoef*slope0 >= slope
+		// second limit: global ceiling relative to the best energy of the run, so the per-step allowance can't accumulate
+		if approxWolfe && approxCeil > 0 && f > fBest+approxCeil*approxNoise*fnoise {
+			approxWolfe = false
+		}
 		curvatureOK := math.Abs(slope) <= gtol*(-slope0)
 
 		info = lsRunning
@@ -434,7 +498,7 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		}
 		//passes both strong Wolfe conditions
 		//if (f <= ftest1 && curvatureOK) || (approxWolfe && curvatureOK) {
-		if f <= ftest1 && curvatureOK {
+		if (f <= ftest1 || approxWolfe) && curvatureOK {
 			info = lsConverged
 		}
 		if info != lsRunning {
@@ -453,15 +517,17 @@ func MTlinesearch(m0 *data.Slice, f0 float64, g *data.Slice, maxDirNorm, step0 f
 		}
 
 		trial := lsPoint{step, f, slope}
-		// if stage1, f is better than bestp, and psi>0, bracket on psi
-		if stage1 && f <= bestPoint.f+fnoise && f > ftest1 {
+		fLow = math.Min(fLow, f)
+		psiLow = math.Min(psiLow, f-step*armijoSlope)
+		// if stage1, f is within noise of the lowest φ seen, and psi>0, bracket on psi
+		if stage1 && f <= fLow+fnoise && f > ftest1 {
 			// Stage 1: apply the updating algorithm to ψ instead of φ.
 			var b, o lsPoint
-			b, o, step, bracketed, casecode = cstep(toPsi(bestPoint), toPsi(otherEndPoint), toPsi(trial), bracketed, stmin, stmax, fnoise)
+			b, o, step, bracketed, casecode = cstep(toPsi(bestPoint), toPsi(otherEndPoint), toPsi(trial), bracketed, stmin, stmax, psiLow, fnoise)
 			bestPoint, otherEndPoint = fromPsi(b), fromPsi(o)
 		} else {
 			// Work on φ itself: stage 2, or stage 1 when the trial is worse than best/trial satisfies Armijo
-			bestPoint, otherEndPoint, step, bracketed, casecode = cstep(bestPoint, otherEndPoint, trial, bracketed, stmin, stmax, fnoise)
+			bestPoint, otherEndPoint, step, bracketed, casecode = cstep(bestPoint, otherEndPoint, trial, bracketed, stmin, stmax, fLow, fnoise)
 		}
 		// Bisection safeguard: if the bracket hasn't shrunk to <66% of its
 		// width two iterations ago, discard cstep's proposal and bisect. new trial point is midway between bracket endpoints

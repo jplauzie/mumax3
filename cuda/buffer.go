@@ -21,6 +21,9 @@ var (
 
 const buf_max = 200 // maximum number of buffers to allocate (detect memory leak early)
 
+// DebugBufCheckLen returns the number of buffers the leak checker currently tracks.
+func DebugBufCheckLen() int { return len(buf_check) }
+
 // Returns a GPU slice for temporary use. To be returned to the pool with Recycle
 func Buffer(nComp int, size [3]int) *data.Slice {
 	if Synchronous {

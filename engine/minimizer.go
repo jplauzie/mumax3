@@ -419,8 +419,18 @@ func (mini *Minimizer) SD_linesearch(m0 *data.Slice, f0, f0Scale float64, k *dat
 	}
 	fmt.Printf("DBG SD_linesearch: max|k|=%e seed=%e step0=%e f0=%e\n", maxDirNorm, seed, step0, f0)
 
-	// k is the search direction s: MTlinesearch only reads it.
-	f, stp, info := MTlinesearch(m0, f0, gradient, maxDirNorm, step0, k, evalEnergyGradient_SD, 0, MinimizeMaxStepAngle, f0Scale)
+	ms := Msat.MSlice()
+	defer ms.Recycle()
+	V := cellVolume() // applied on the host in float64; keeps ~1e-26 out of float32
+
+	// k is the search direction s: only read. gradient is the gradient at m0 (step 0).
+	slope0 := lsSlopeAt(gradient, m0, k, ms, V, 0)
+	eval := func(alpha float64) (float64, float64) {
+		lsMoveTo(m0, k, alpha) // straight or Cayley trial point, see lsCayley
+		f := evalEnergyGradient_SD(gradient)
+		return f, lsSlopeAt(gradient, m0, k, ms, V, alpha)
+	}
+	f, stp, info := MTlinesearch(f0, slope0, maxDirNorm, step0, eval, 0, MinimizeMaxStepAngle, f0Scale, 0, 0, 0) // last three args 0: no approximate-Wolfe acceptance (and no ceiling) for SD
 
 	ok = stp > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) &&
 		(info == lsConverged || info == lsAtMaxStep || f < f0)
