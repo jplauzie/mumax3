@@ -505,6 +505,7 @@ func (l *LBFGSMinimizer) Step() {
 	}
 
 	l.globIter++
+	minimizeLogStep(l.grad)
 	NSteps++
 }
 
@@ -613,6 +614,7 @@ func (l *LBFGSMinimizer) MinimizeLBFGS() bool {
 
 	RunWhile(cond)
 	pause = true
+	closeMinimizeLog()
 
 	// like Minimize(): a run that stopped because no descent step exists counts as converged
 	MinimizeConverged = l.converged || l.stuck
