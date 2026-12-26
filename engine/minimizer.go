@@ -3,10 +3,8 @@ package engine
 // Minimize follows the steepest descent method as per Exl et al., JAP 115, 17D118 (2014).
 
 import (
-	"bufio"
 	"fmt"
 	"math"
-	"os"
 	"time"
 
 	"github.com/mumax/3/cuda"
@@ -19,15 +17,10 @@ var (
 	StopMaxDm              float64 = 1e-6 // stop minimizer if sampled dm is smaller than this
 	MinimizeWallClockTime  float64 = -1.0 // wall-clock time limit for minimization
 	MinimizeConverged      bool           // true if minimize converged, and false if the maximum wall-clock time is reached
-	MinimizeLineSearchMode int     = 0    // 0: original, 1: cold-start line search only, 2: + bad-step recovery and convergence rescue, 3: + bad-step recovery and GLL energy test every step
+	MinimizeLineSearchMode int     = 0    // 0: original, 1: cold-start line search only, 2: + bad-step recovery and convergence rescue, 3: as 2, plus GLL energy test every step
 	MinimizeMaxStepAngle   float64 = 0    // <=0 disables the angle cap in SD line searches
 	MinimizeMaxStall       int     = 3    // consecutive no-progress rescues before rescues are switched off
-	MinimizeLogFile        string         // diagnostic: if set, Minimize() appends step, <mz>, E, max|torque| per step to this file
-	minLogF                *os.File
-	minLog                 *bufio.Writer
 )
-
-var dbgStep int // temporary debug counter
 
 // sdFallbackDisplacements are max per-cell |Δm| tried in order (as d/maxDirNorm along k)
 // when a line search fails. The first one that passes the GLL test is accepted; if none
@@ -40,10 +33,9 @@ func init() {
 	DeclVar("MinimizerSamples", &DmSamples, "Number of max dM to collect for Minimize convergence check. In line-search mode 3 this is also the number of recent energies used for the non-monotone (GLL) test.")
 	DeclVar("MinimizeWallClockTime", &MinimizeWallClockTime, "Wall-clock time limit (seconds) for Minimize that will interrupt the minimization if exceeded. Set to -1 (default) to disable. An interrupted minimization does not guarantee a correct solution.")
 	DeclVar("MinimizeLineSearchMode", &MinimizeLineSearchMode,
-		"Minimize() line-search mode. 0: original BB steps, no line search (default). 1: line search for the first step only. 2: as 1, and also recover from bad BB steps (NaN/Inf/0), and try a line search when the dm criterion would declare convergence, continuing if it finds real progress. 3: as 1, and also recover from bad BB steps, and apply the non-monotone GLL energy test (over the last MinimizerSamples energies) to every BB step (Exl et al. 2014; one extra energy evaluation per step).")
+		"Minimize() line-search mode. 0: original BB steps, no line search (default). 1: line search for the first step only. 2: as 1, and also recover from bad BB steps (NaN/Inf/0), and try a line search when the dm criterion would declare convergence, continuing if it finds real progress. 3: as 2, and also apply the non-monotone GLL energy test (over the last MinimizerSamples energies) to every BB step (Exl et al. 2014; one extra energy evaluation per step).")
 	DeclVar("MinimizeMaxStepAngle", &MinimizeMaxStepAngle, "Max rotation angle (degrees) per line-search trial step in Minimize(); <=0 disables (default: 0). Clamped to 89 max.")
-	DeclVar("MinimizeMaxStall", &MinimizeMaxStall, "Minimize: number of consecutive no-progress rescues before further rescues are disabled. In mode 3 these are GLL line-search rescues (BB steps are then accepted unconditionally until the energy drops below the level at the start of the streak). In mode 2 these are convergence rescues (the run then exits as converged). Default: 3.")
-	DeclVar("MinimizeLogFile", &MinimizeLogFile, "Diagnostic: write step, <mz>, energy and max torque for every Minimize() step to this file. Empty (default) disables. Costs one extra energy evaluation per step.")
+	DeclVar("MinimizeMaxStall", &MinimizeMaxStall, "Minimize: number of consecutive no-progress rescues before further rescues are disabled. In modes 2 and 3 these are convergence rescues (the run then exits as converged). In mode 3 these are also GLL line-search rescues (BB steps are then accepted unconditionally until the energy drops below the level at the start of the streak). Default: 3.")
 }
 
 // fixed length FIFO. Items can be added but not removed
@@ -92,8 +84,8 @@ type Minimizer struct {
 	lastF float64 // energy at the current M; valid only if haveF
 	haveF bool
 
-	rescueStall int     // consecutive convergence candidates without energy progress since the last rescue (mode 2)
-	fRescue     float64 // energy at the last accepted convergence-rescue point (mode 2)
+	rescueStall int     // consecutive convergence candidates without a new record energy (modes 2, 3)
+	fRescue     float64 // record (lowest) energy at convergence candidates and rescues
 	haveRescue  bool
 	lastScale   float64 // energy noise scale at the current M; valid only if haveF
 }
@@ -156,9 +148,6 @@ func (mini *Minimizer) Step() {
 	if mini.mode == 0 {
 		// Original behavior: no line search at all, fixed h seed,
 		// unconditional BB step every time.
-		if mini.firstStep {
-			fmt.Printf("DBG old path first step: max|k|=%e h=%e\n", cuda.MaxVecNorm(k), h)
-		}
 		cuda.Minimize(m, m0, k, h)
 		torqueFn(k)
 		trialF = 0 // unused in this path
@@ -214,8 +203,6 @@ func (mini *Minimizer) Step() {
 		}
 
 		if mini.mode == 3 && moved {
-			fmt.Printf("DBG stall: f=%.15e fRef=%.15e stallCount=%d gllOff=%v\n",
-				trialF, mini.fRef, mini.stallCount, mini.gllOff)
 			// end a no-progress streak (and re-enable GLL rescues) once the energy has
 			// dropped below the streak's reference by more than float32 noise
 			if mini.stallCount > 0 && trialF < mini.fRef-4*f32eps*mini.lastScale {
@@ -245,11 +232,6 @@ func (mini *Minimizer) Step() {
 
 	max_dm := cuda.MaxVecNorm(dm)
 	mini.lastDm.Add(max_dm)
-	if dbgStep < 15 {
-		fmt.Printf("DBG step %d: max_dm=%e ring.Max=%e ring.count=%d max|k|=%e h=%e\n",
-			dbgStep, max_dm, mini.lastDm.Max(), mini.lastDm.count, cuda.MaxVecNorm(k), h)
-		dbgStep++
-	}
 	setLastErr(mini.lastDm.Max())
 
 	var nom, div float32
@@ -272,16 +254,15 @@ func (mini *Minimizer) Step() {
 
 	M.normalize()
 
-	// Mode 2: the dm ring says "converged"; try one line search before exiting.
-	if mini.mode == 2 && mini.lastDm.count >= DmSamples && mini.lastDm.Max() <= StopMaxDm {
+	// Modes 2 and 3: the dm ring says "converged"; try one line search before exiting.
+	if mini.mode >= 2 && mini.lastDm.count >= DmSamples && mini.lastDm.Max() <= StopMaxDm {
 		mini.convergenceRescue()
 	}
-	minimizeLogStep(mini.k)
 	NSteps++
 }
 
-// convergenceRescue is called (mode 2) when the dm ring says "converged". It tries one line
-// search along the current torque. If that finds a real energy decrease with a
+// convergenceRescue is called (modes 2 and 3) when the dm ring says "converged". It tries
+// one line search along the current torque. If that finds a real energy decrease with a
 // displacement larger than StopMaxDm, the BB iteration had stalled: take the step,
 // clear the dm ring and carry on. Otherwise leave the ring full so the run stops.
 // On return M and mini.k are consistent (k = torque at M) in every case.
@@ -290,17 +271,23 @@ func (mini *Minimizer) convergenceRescue() {
 	size := m.Size()
 	k := mini.k
 
-	f0 := energyAtAccepted()
-	f0Scale := lastEnergyScale
+	// Energy at the current (accepted) M. Mode 3 cached it when it accepted this
+	// step; mode 2's plain BB step did not, so compute it.
+	var f0, f0Scale float64
+	if mini.haveF {
+		f0, f0Scale = mini.lastF, mini.lastScale
+	} else {
+		f0 = energyAtAccepted()
+		f0Scale = lastEnergyScale // set by the evaluation on the line above
+	}
 	noise := 4 * f32eps * f0Scale
 
-	// Did the BB phase since the last rescue make energy progress?
-	if mini.haveRescue {
-		if f0 < mini.fRescue-noise {
-			mini.rescueStall = 0
-		} else {
-			mini.rescueStall++
-		}
+	// Is this candidate a new record?
+	if !mini.haveRescue || f0 < mini.fRescue-noise {
+		mini.fRescue, mini.haveRescue = f0, true
+		mini.rescueStall = 0
+	} else {
+		mini.rescueStall++
 		if mini.rescueStall >= MinimizeMaxStall {
 			return // bottomed out: let the run converge
 		}
@@ -316,15 +303,28 @@ func (mini *Minimizer) convergenceRescue() {
 		return // M, k untouched: converged
 	}
 	setMaxTorque(k)
-	fmt.Printf("DBG convRescue: f0=%e newF=%e disp=%e stop=%e rescueStall=%d\n",
-		f0, newF, step*dirNorm, StopMaxDm, mini.rescueStall)
+
+	// M moved: keep the cache and the GLL state consistent with the new point.
+	// (M is at the last evaluated trial, so lastEnergyScale matches newF.)
+	mini.lastF, mini.lastScale, mini.haveF = newF, lastEnergyScale, true
+	if mini.mode == 3 {
+		mini.lastEnergy.Add(newF)
+		// same GLL streak-ending rule as in Step()
+		if mini.stallCount > 0 && newF < mini.fRef-4*f32eps*mini.lastScale {
+			mini.stallCount = 0
+			mini.gllOff = false
+		}
+	}
 
 	if newF < f0-noise && step*dirNorm > StopMaxDm {
 		// real progress available: BB had stalled
-		mini.fRescue, mini.haveRescue = newF, true
-		mini.lastDm = FifoRing(DmSamples) // re-arm the convergence check
-		mini.h = float32(step)            // restart BB from the step the search accepted
-		mini.haveF = false
+		if newF < mini.fRescue-noise {
+			mini.rescueStall = 0 // the rescue itself set a new record
+		}
+		mini.fRescue = math.Min(mini.fRescue, newF) // running minimum: never rises
+		mini.lastDm = FifoRing(DmSamples)           // re-arm the convergence check
+		mini.h = float32(step)                      // restart BB from the step the search accepted
+		mini.hBadNext = false                       // h is now a valid BB seed
 	}
 	// else: the step was accepted (it did not raise E) but there is nothing
 	// significant left, so the ring stays full and the run exits.
@@ -338,8 +338,6 @@ func (mini *Minimizer) convergenceRescue() {
 // (mini.gllOff) from the next step on. Returns the energy at the new M and whether a
 // step was taken; k is the torque at M.
 func (mini *Minimizer) gllRescue(m0 *data.Slice, f0, f0Scale float64, k, kTrial *data.Slice, h float32) (float64, bool) {
-	fmt.Printf("DBG GLL rescue: f0=%e windowMax=%e stallCount=%d gllOff=%v\n",
-		f0, mini.lastEnergy.Max(), mini.stallCount, mini.gllOff)
 	if mini.stallCount == 0 {
 		mini.fRef = f0
 	}
@@ -350,7 +348,6 @@ func (mini *Minimizer) gllRescue(m0 *data.Slice, f0, f0Scale float64, k, kTrial 
 
 	data.Copy(M.Buffer(), m0) // early returns of the search leave M untouched
 	newF, _, ok := mini.SD_linesearch(m0, f0, f0Scale, k, math.Abs(float64(h)))
-	fmt.Printf("DBG GLL result: ok=%v newF=%e (f0=%e)\n", ok, newF, f0)
 	if ok {
 		return newF, true
 	}
@@ -417,7 +414,6 @@ func (mini *Minimizer) SD_linesearch(m0 *data.Slice, f0, f0Scale float64, k *dat
 			step0 = coldDisplacement / maxDirNorm
 		}
 	}
-	fmt.Printf("DBG SD_linesearch: max|k|=%e seed=%e step0=%e f0=%e\n", maxDirNorm, seed, step0, f0)
 
 	ms := Msat.MSlice()
 	defer ms.Recycle()
@@ -430,11 +426,10 @@ func (mini *Minimizer) SD_linesearch(m0 *data.Slice, f0, f0Scale float64, k *dat
 		f := evalEnergyGradient_SD(gradient)
 		return f, lsSlopeAt(gradient, m0, k, ms, V, alpha)
 	}
-	f, stp, info := MTlinesearch(f0, slope0, maxDirNorm, step0, eval, 0, MinimizeMaxStepAngle, f0Scale, 0, 0, 0) // last three args 0: no approximate-Wolfe acceptance (and no ceiling) for SD
+	f, stp, info := MTlinesearch(f0, slope0, maxDirNorm, step0, eval, MinimizeMaxStepAngle, f0Scale, 0, 0, 0) // last three args 0: no approximate-Wolfe acceptance (and no ceiling) for SD
 
 	ok = stp > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) &&
 		(info == lsConverged || info == lsAtMaxStep || f < f0)
-	fmt.Printf("DBG SD_linesearch result: ok=%v f=%e step=%e info=%d evals-done\n", ok, f, stp, info)
 	if !ok {
 		// M may be at a trial point (step > 0 with lsAtMinStep / lsNoProgress /
 		// lsMaxEvals and f >= f0, or a non-finite trial). Put it back and leave k alone.
@@ -520,7 +515,6 @@ func Minimize() bool {
 	}
 
 	RunWhile(cond)
-	closeMinimizeLog()
 	pause = true
 	// if the loop ended because of convergence, then MinimizeConverged is true. If the loop ended because of wall-clock time, then MinimizeConverged is false.
 	MinimizeConverged = mini.stuck || !(mini.lastDm.count < DmSamples || mini.lastDm.Max() > StopMaxDm)
@@ -561,33 +555,4 @@ func evalEnergyGradient_SD(g *data.Slice) float64 {
 	torqueFn(g)
 	cuda.Madd2(g, g, g, -1.0, 0.0) // g = -torque = positive gradient
 	return minimizerEnergy()
-}
-
-// minimizeLogStep writes one diagnostic line. Uses GetTotalEnergy (not minimizerEnergy)
-// so it does not touch lastEnergyScale.
-func minimizeLogStep(k *data.Slice) {
-	if MinimizeLogFile == "" {
-		return
-	}
-	if minLog == nil {
-		f, err := os.Create(OD() + MinimizeLogFile)
-		if err != nil {
-			panic(err)
-		}
-		minLogF, minLog = f, bufio.NewWriter(f)
-		fmt.Fprintln(minLog, "# step mz energy max_torque")
-	}
-	mz := sAverageMagnet(M.Buffer())[2]
-	fmt.Fprintf(minLog, "%d %.12e %.17e %.9e\n", NSteps, mz, GetTotalEnergy(), cuda.MaxVecNorm(k))
-	if NSteps%1000 == 0 {
-		minLog.Flush()
-	}
-}
-
-func closeMinimizeLog() {
-	if minLog != nil {
-		minLog.Flush()
-		minLogF.Close()
-		minLog, minLogF = nil, nil
-	}
 }

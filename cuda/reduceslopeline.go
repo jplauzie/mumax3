@@ -26,8 +26,8 @@ func ensureSlopeBuffers() int {
 }
 
 // SlopeAlongLine returns phi'(step) for phi(a) = E(normalize(wa + a*s)):
-// sum over cells of (g . s) / |wa + step*s|, with g the gradient at the normalized trial point.
-// Kahan-compensated per thread, warp-shuffle block reduction, final combine Kahan on the GPU.
+// sum over cells of Ms (g . s) / |wa + step*s|, with g the gradient at the normalized trial point.
+// Without the cell volume (apply it on the host).
 func SlopeAlongLine(g, wa, s *data.Slice, ms MSlice, step float32) float64 {
 	util.Argument(g.Size() == wa.Size() && g.Size() == s.Size())
 	util.Argument(g.NComp() == 3 && wa.NComp() == 3 && s.NComp() == 3)
@@ -42,7 +42,6 @@ func SlopeAlongLine(g, wa, s *data.Slice, ms MSlice, step float32) float64 {
 		slopePartials, step, g.Len(), reducecfg)
 	k_reduceslopeline_combine_async(slopeOut, slopePartials, nb, combineCfg)
 
-	// mirror copyback(): async copy of 4 bytes, then synchronize the stream
 	var out float32
 	cu.MemcpyDtoH(unsafe.Pointer(&out), cu.DevicePtr(uintptr(slopeOut)), cu.SIZEOF_FLOAT32)
 	return float64(out)
@@ -54,7 +53,7 @@ func SlopeAlongLine(g, wa, s *data.Slice, ms MSlice, step float32) float64 {
 //
 // i.e. sum over cells of 4 Ms [(4 - a^2 S)(g.s) - 4 a S (g.m0)] / (4 + a^2 S)^2, S = |s|^2 per cell,
 // with g the (positive) gradient = -torque at the trial point m(step). Without the cell volume
-// (apply it on the host). Requires s . m0 = 0 per cell. Same reduction scheme as SlopeAlongLine.
+// (apply it on the host). Requires s . m0 = 0 per cell.
 func SlopeAlongCayley(g, m0, s *data.Slice, ms MSlice, step float32) float64 {
 	util.Argument(g.Size() == m0.Size() && g.Size() == s.Size())
 	util.Argument(g.NComp() == 3 && m0.NComp() == 3 && s.NComp() == 3)
@@ -74,12 +73,9 @@ func SlopeAlongCayley(g, m0, s *data.Slice, ms MSlice, step float32) float64 {
 	return float64(out)
 }
 
-// WeightedDotInto computes dst[0] = sum_i Ms_i (a_i . b_i) into a persistent 1-float device
-// buffer, without copying back to the host. No cell-volume factor: it cancels in the ratios
-// L-BFGS forms, so the float32 kernels never see V ~ 1e-24.
-// It overwrites dst (no zeroing needed) and is deterministic: per-block partials with a fixed
-// order, combined by the double-accumulating reduceslopeline_combine kernel. Replaces the old
-// atomicAdd-based DotInto, which cannot work with the deterministic reducedot (one partial per block).
+// WeightedDotInto computes dst[0] = sum_i Ms_i (a_i . b_i) into a 1-float device buffer,
+// without copying back to the host. No cell-volume factor: it cancels in the ratios
+// L-BFGS forms. It overwrites dst and is deterministic.
 func WeightedDotInto(a, b *data.Slice, ms MSlice, dst unsafe.Pointer) {
 	util.Argument(a.Size() == b.Size())
 	util.Argument(a.NComp() == 3 && b.NComp() == 3)

@@ -49,10 +49,6 @@ func Dot(a, b *data.Slice) float32 {
 	return result
 }
 
-// NOTE: DotInto (atomicAdd into a 1-float device scalar) was removed: the deterministic reducedot
-// writes one partial per block, so it can no longer target a 1-float buffer. The device-resident
-// L-BFGS dot products use WeightedDotInto (reduceslopeline.go) instead.
-
 // ScalarMadd2Into computes dst[0] = fac1*src1[0] + fac2*src2[0] for
 // single-float device buffers. Generalizes ScaleInto (which is just this
 // with src2==src1, fac2==0).
